@@ -3,19 +3,21 @@ set -euo pipefail
 # Code Forge installer — and updater. This script is the dependency
 # updater, not just a first installer: every run first prints what
 # needs updating (system packages, the Python packages that
-# requirements.txt pins, Ollama), then installs what is missing and
-# upgrades what is outdated. Run it again any time to bring an
-# existing install current; re-running is safe.
+# requirements.txt pins, the built-in local engine), then installs
+# what is missing and upgrades what is outdated. Run it again any
+# time to bring an existing install current; re-running is safe.
 #   ./install.sh --list-only   Read-only: print the update listing
 #                              and exit without changing anything.
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 command -v python3 >/dev/null || { echo "Python 3 is required." >&2; exit 1; }
 
-# Ollama floor: models on the roster (e.g. lfm3) need Ollama 0.40.13
-# or newer just to load, so anything older is flagged in the listing
-# below. install.sh only ever CHECKS Ollama — installing or updating
-# it stays a manual step from https://ollama.com/download.
-OLLAMA_MIN_VERSION="0.40.13"
+# Fyrn embed: Code Forge's local engine is built in — the engine
+# package rides in engine/ and its one native dependency installs
+# from the wheel file bundled in wheels/. The wheel is never
+# installed as a bare package name: the public index carries no
+# ready-made build for it, so a name install would try (and on
+# most PCs fail) to compile it from source.
+ENGINE_WHEEL="$ROOT/wheels/llama_cpp_python-0.3.37-py3-none-linux_x86_64.whl"
 
 LIST_ONLY=0
 [ "${1:-}" = "--list-only" ] && LIST_ONLY=1
@@ -108,35 +110,47 @@ else
   echo "  (no environment yet — the first install below creates it)"
 fi
 
-echo "Ollama:"
-OLLAMA_STATE="ok"
-if command -v ollama >/dev/null; then
-  OLLAMA_VER="$(ollama --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
-  if [ -z "$OLLAMA_VER" ]; then
-    echo "  installed, but its version could not be read (minimum: $OLLAMA_MIN_VERSION)"
-  elif dpkg --compare-versions "$OLLAMA_VER" lt "$OLLAMA_MIN_VERSION"; then
-    OLLAMA_STATE="old"
-    echo "  version $OLLAMA_VER is BELOW the minimum $OLLAMA_MIN_VERSION — update it from https://ollama.com/download (install.sh checks Ollama but never installs or updates it)"
-  else
-    echo "  version $OLLAMA_VER (minimum $OLLAMA_MIN_VERSION) — OK"
-  fi
+echo "Local engine (built in):"
+ENGINE_STATE="pending"
+if [ ! -f "$ENGINE_WHEEL" ]; then
+  ENGINE_STATE="missing"
+  echo "  the bundled engine wheel is missing from this download — the install step below cannot finish without it"
+elif [ "$VENV_EXISTED" -eq 1 ] && PYTHONPATH="$ROOT/engine" "$ROOT/.venv/bin/python" -c "import llama_cpp; import fyrn.core" >/dev/null 2>&1; then
+  ENGINE_STATE="ok"
+  echo "  installed and verified (the engine imports cleanly)"
 else
-  OLLAMA_STATE="missing"
-  echo "  not installed — get it from https://ollama.com/download (install.sh never installs Ollama itself)"
+  echo "  the install step below installs it from the bundled wheel and verifies it"
 fi
 
 # The headline verdict requires EVERYTHING to be in place: no
 # outdated packages, no missing ones, an existing environment and
-# a healthy Ollama. With packages missing or no venv yet, the
-# install step below is about to install things, so "nothing
-# needs updating" would be a lie (B32).
-if [ ${#SYS_OUTDATED[@]} -eq 0 ] && [ ${#PY_OUTDATED[@]} -eq 0 ] && [ ${#MISSING[@]} -eq 0 ] && [ "$VENV_EXISTED" -eq 1 ] && [ "$OLLAMA_STATE" = "ok" ]; then
+# a verified built-in engine. With packages missing or no venv
+# yet, the install step below is about to install things, so
+# "nothing needs updating" would be a lie (B32).
+if [ ${#SYS_OUTDATED[@]} -eq 0 ] && [ ${#PY_OUTDATED[@]} -eq 0 ] && [ ${#MISSING[@]} -eq 0 ] && [ "$VENV_EXISTED" -eq 1 ] && [ "$ENGINE_STATE" = "ok" ]; then
   echo "Everything is up to date — nothing needs updating."
 fi
 
 if [ "$LIST_ONLY" -eq 1 ]; then
   echo "List-only mode: nothing was changed."
   exit 0
+fi
+
+# Fyrn embed: two hard requirements, checked before anything
+# changes. Without the bundled wheel there is nothing to install
+# the engine from, and the engine plus its Python environment
+# need real disk room (at least 1 GB free). Both failures are
+# plain and final — the engine is core, never an optional extra.
+if [ ! -f "$ENGINE_WHEEL" ]; then
+  echo "FAILED: the bundled local-engine wheel is missing: $ENGINE_WHEEL" >&2
+  echo "This download is incomplete — download Code Forge again in full, then run the installer." >&2
+  exit 1
+fi
+FREE_KB="$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 {print $4}')"
+if [ -n "${FREE_KB:-}" ] && [ "$FREE_KB" -lt 1048576 ]; then
+  echo "FAILED: not enough free disk space — Code Forge and its built-in engine need at least 1 GB free, and this PC has less." >&2
+  echo "Free some space, then run the installer again." >&2
+  exit 1
 fi
 
 # ------------------------------------------------------------------
@@ -188,6 +202,15 @@ if [ "$VENV_EXISTED" -eq 1 ] && ! "$ROOT/.venv/bin/python" -m pip --version >/de
   VENV_EXISTED=0
 fi
 python3 -m venv "$ROOT/.venv"
+# Fyrn embed: the engine's native dependency installs from the
+# bundled wheel file, early in the sequence (the addendum's
+# order: environment, pip, wheel, requirements, verification).
+# A failed engine install is a failed install — said plainly,
+# with a non-zero exit, never carried on past.
+if ! "$ROOT/.venv/bin/python" -m pip install "$ENGINE_WHEEL"; then
+  echo "FAILED: the bundled local engine did not install. Re-run the installer; if it keeps failing, download Code Forge again in full." >&2
+  exit 1
+fi
 if [ "$VENV_EXISTED" -eq 1 ]; then
   # Update run on an existing install: refresh pip, then upgrade
   # what requirements.txt pins. Non-fatal — a failed upgrade prints
@@ -206,6 +229,16 @@ else
   "$ROOT/.venv/bin/python" -m pip install --upgrade pip
   "$ROOT/.venv/bin/python" -m pip install -r "$ROOT/requirements.txt"
 fi
+# The engine verification: both halves must import — the native
+# library, and Forge's engine package with engine/ on the path
+# (the same wiring the app itself uses at startup). A failed
+# check is a failed install, said plainly, with a non-zero exit.
+if ! PYTHONPATH="$ROOT/engine" "$ROOT/.venv/bin/python" -c "import llama_cpp; import fyrn.core" >/dev/null 2>&1; then
+  echo "FAILED: the local engine check failed — the built-in engine does not import, so local models would not run." >&2
+  echo "Re-run the installer; if it keeps failing, download Code Forge again in full." >&2
+  exit 1
+fi
+echo "Local engine: installed from the bundled wheel and verified."
 mkdir -p "$HOME/.local/share/applications"
 # The app-menu entry uses the shipped icon when it is there (the
 # Release zip carries assets/code-forge.png); a plain checkout
@@ -226,7 +259,6 @@ DESKTOP
 # Retire the old menu entry name so the menu never shows two Forges.
 rm -f "$HOME/.local/share/applications/linux-forge-agent-shell.desktop"
 chmod +x "$ROOT/run.sh" "$ROOT/install.sh"
-command -v ollama >/dev/null || echo "NOTE: Ollama is not installed — the Forge needs it running locally. Get it from https://ollama.com/download and start it before launching."
 if [ "$VENV_EXISTED" -eq 1 ]; then
   echo "Update summary:"
   if [ ${#SYS_OUTDATED[@]} -gt 0 ]; then
@@ -241,9 +273,7 @@ if [ "$VENV_EXISTED" -eq 1 ]; then
   else
     echo "  Python packages NOT upgraded (manual command above)"
   fi
-  if [ "$OLLAMA_STATE" = "old" ]; then
-    echo "  Ollama still needs a manual update: https://ollama.com/download"
-  fi
+  echo "  local engine: installed from the bundled wheel and verified"
 fi
 # Sweep R165: the final word on system packages — re-probed AFTER
 # the install step. Anything still missing gets a loud warning with

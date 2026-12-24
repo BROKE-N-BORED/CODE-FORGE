@@ -156,7 +156,7 @@ def verdict_text(v: dict) -> str:
         f"for {v['model']} + {OS_RESERVE_GB} GB left for the OS",
         f"CPU: load {v['load_1min']} on {v['threads']} threads"
         f"{' — BUSY, wait' if v['cpu_busy'] else ' — OK'}",
-        "Ollama loaded: " + (", ".join(v["ollama_loaded"]) or "none"),
+        "Local engine loaded: " + (", ".join(v["ollama_loaded"]) or "none"),
     ]
     if v["already_loaded"]:
         lines.append("VERDICT: already loaded — no swap needed, safe to run")

@@ -1,0 +1,21 @@
+# Fyrn engine embed: the engine core's ONLY third-party dependency.
+#
+# llama-cpp-python ships NO wheels on PyPI, and 0.3.37 has no wheel on
+# the project's own CPU index either (source only). A plain
+# `pip install llama-cpp-python` therefore builds llama.cpp from
+# source: it needs a C compiler + cmake and takes 15-30 minutes on a
+# 2-core PC. NEVER let that happen on a user's machine.
+#
+# Install order (see EMBED.md):
+#   1. pip install wheels/llama_cpp_python-0.3.37-py3-none-linux_x86_64.whl
+#      (the bundled wheel, built from the 0.3.37 source; SHA-256
+#      5399a522d12b3af69183de4920292f684a581ff2ae14b811db203ca5f13595b5)
+#   2. pip install -r requirements-engine.txt
+#      The pin below is then already satisfied, and --only-binary
+#      guarantees pip can never fall back to a source build.
+#
+# PySide6 is NOT a dependency of the engine core. It is Fyrn's GUI
+# toolkit only; the engine modules import nothing from it.
+--extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+--only-binary=llama-cpp-python
+llama-cpp-python==0.3.37

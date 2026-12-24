@@ -251,6 +251,7 @@ from . import providers as providers_mod
 from . import secrets as secrets_mod
 from . import decisions as decisions_mod
 from . import lightmachine as light_mod
+from . import toolgroups as toolgroups_mod
 
 # Note 20: how many times a failed SKRIBE grade may bounce a turn back
 # for revision before unverified files are reported up instead. One
@@ -1442,6 +1443,7 @@ class AgentWorker(QThread):
                  auto_snapshot_edits: bool = True,
                  checkpoint_mode: str = "off",
                  checkpoint_app_dir=None,
+                 toolgroups_app_dir=None,
                  disabled_tools=None,
                  result_digest_chars=None,
                  turn_timeout_minutes=None,
@@ -1709,6 +1711,23 @@ class AgentWorker(QThread):
         self.checkpoint_mode = (checkpoint_mode if checkpoint_mode in
                                 ("off", "files", "task", "both") else "off")
         self.checkpoint_app_dir = checkpoint_app_dir
+        # Surface fix (2026-12-22; per-task rework the same
+        # day): the app data folder the tool-group state files
+        # live in (forge/toolgroups.py), handed over by the
+        # window the way checkpoint_app_dir is. Group state is
+        # PER TURN, keyed by a token this worker owns (see
+        # _turn_token): the turn's on-set is re-read from its
+        # file on EVERY _configured_schemas call, so a group
+        # turned on mid-turn (by the load_tool_group tool) joins
+        # the offer at the next generation, and a history fold
+        # inside the turn can never lose it: the state is the
+        # file, not the transcript. The turn's end clears the
+        # file, so nothing stays on for the next task. None
+        # (bare constructions, every pre-fix test) turns
+        # grouping off: the configured surface is exactly what
+        # it was.
+        self.toolgroups_app_dir = toolgroups_app_dir
+        self._toolgroups_token = None
         # Contained run (owner directive, 2026-11-09): the owner's
         # Settings → Behavior cage. OFF (the default) means _dispatch
         # calls execute_tool exactly as it always has — the policy
@@ -2078,11 +2097,79 @@ class AgentWorker(QThread):
         later diagnosis can see the turn recovered — or tried to."""
         self._log("model_start_retry", detail=line)
 
+    @property
+    def toolgroups_token(self):
+        """This worker's current turn token for tool-group state
+        (forge/toolgroups.py), or None when no turn has needed
+        one yet. Read by the window's context gauge, which
+        measures the offer of the turn in view; the token itself
+        is minted and owned here (see _turn_token)."""
+        return self._toolgroups_token
+
+    def _turn_token(self):
+        """The turn token, minted on first use. Lazy by design:
+        a turn that never touches tool groups writes nothing and
+        clears nothing, and tests that drive the offer directly
+        (no run()) still get one consistent token per worker —
+        one worker, one turn, one token."""
+        if self._toolgroups_token is None:
+            self._toolgroups_token = toolgroups_mod.new_turn_token()
+        return self._toolgroups_token
+
+    def _begin_toolgroups_turn(self):
+        """Surface fix rework (2026-12-22): a turn starts with
+        no tool groups on. Any token an earlier turn of a REUSED
+        worker still holds is cleared and dropped (the reset law
+        below: per-turn state never leaks across turns), a fresh
+        token is minted for this turn, and stale turn files —
+        state of turns that ended without clearing, a crash or a
+        kill — are swept. Grouping off (no app dir) just drops
+        the token: there is no state to own."""
+        if self.toolgroups_app_dir is None:
+            self._toolgroups_token = None
+            return
+        if self._toolgroups_token is not None:
+            toolgroups_mod.clear_turn(self.toolgroups_app_dir,
+                                      self._toolgroups_token)
+        self._toolgroups_token = toolgroups_mod.new_turn_token()
+        toolgroups_mod.sweep_stale_turns(self.toolgroups_app_dir)
+
+    def _end_toolgroups_turn(self):
+        """Surface fix rework (2026-12-22): the turn is over, so
+        its tool groups turn off with it — clearing the token's
+        state file is what "off when the task ends" means, and
+        dropping the token means even this same worker object
+        starts its next turn from the core offer. Fail-soft
+        (clear_turn never raises): teardown must not mask the
+        turn's real outcome."""
+        if self.toolgroups_app_dir is not None \
+                and self._toolgroups_token is not None:
+            toolgroups_mod.clear_turn(self.toolgroups_app_dir,
+                                      self._toolgroups_token)
+        self._toolgroups_token = None
+
+    def _load_tool_group_tool(self, args: dict) -> str:
+        """Surface fix rework (2026-12-22): the group loader is
+        worker-state, not execute_tool state — a group is on for
+        THIS turn only, keyed by this worker's turn token, so
+        the execute path needs the worker (the export_replay
+        shape in _dispatch). The app dir is the worker's own
+        when grouping is on, else the default app data folder
+        (a bare worker's loads land in a turn file no offer
+        reads, because its surface is ungrouped anyway)."""
+        app_dir = self.toolgroups_app_dir
+        if app_dir is None:
+            app_dir = toolgroups_mod.default_app_dir()
+        return tools_mod._run_load_tool_group(
+            args, app_dir=app_dir, token=self._turn_token())
+
     def _configured_schemas(self):
         """The CONFIGURED surface: every tool the owner has
         configured and the mode allows — the kill switch, the
-        Research web switch, and the mode filter, exactly as
-        _schemas used to return. P0a split this out of _schemas:
+        Research web switch, the tool-group filter (surface fix,
+        2026-12-22: a group that is off for this turn is not
+        configured for this offer), and the mode filter, exactly
+        as _schemas used to return. P0a split this out of _schemas:
         the offered surface is now the configured surface trimmed
         to fit the window (see _schemas), and _record_surface
         fingerprints THIS one, so a budget trim never reads as an
@@ -2105,6 +2192,19 @@ class AgentWorker(QThread):
             all_schemas = [s for s in all_schemas
                            if s["function"]["name"]
                            not in RESEARCH_BROWSE_TOOLS]
+        if self.toolgroups_app_dir is not None:
+            # Surface fix (2026-12-22; per-task rework the same
+            # day): tool groups. A tool whose group is not on for
+            # THIS turn is not offered, in any mode — the filter
+            # sits with the kill switch above the mode filter,
+            # and the turn's on-set is read from its own state
+            # file on every call (forge/toolgroups.py), so a
+            # group turned on earlier in this same turn is
+            # already in effect here, and no other turn's groups
+            # can appear.
+            all_schemas = toolgroups_mod.offered_schemas(
+                all_schemas, self.toolgroups_app_dir,
+                self._turn_token())
         mode = self.permissions.get("mode", "code")
         if mode == "code":
             return all_schemas
@@ -2233,6 +2333,14 @@ class AgentWorker(QThread):
             self._log("tool_surface_changed", previous=previous,
                       fingerprint=fingerprint, tools=len(schemas),
                       mode=mode)
+        # Surface fix (2026-12-22; rework note the same day): a
+        # tool-group load or unload (the load_tool_group tool,
+        # read-class plumbing — no gate) is the one
+        # model-initiated cause of a configured-surface change;
+        # it lands in the same tool_surface_changed event as an
+        # owner's configuration change, because the turn state
+        # file it writes is re-read on every prompt build of the
+        # turn.
         self.surface_state["fingerprint"] = fingerprint
         self.surface_state["mode"] = mode
         self.surface_state["tools"] = len(schemas)
@@ -2314,6 +2422,19 @@ class AgentWorker(QThread):
             self.workspace, docker=self.contained_docker,
             docker_image=self.contained_docker_image)
 
+    def _hook_containment_root(self):
+        """The containment root for this turn's hook/verify commands,
+        or None when the owner has Contained run off (the default).
+
+        Combined-list C6 (2026-11-13): hooks run locally — even when
+        the turn's contained run is Docker-caged, the cage covers
+        tool commands, not hooks — so the root is the project
+        workspace either way and the command-text check in
+        hooks.run_hook is the enforcement for them. None keeps every
+        hook call byte-for-byte the old behavior."""
+        containment = self._containment()
+        return containment.root if containment is not None else None
+
     def _production(self):
         """The project's production markings (item C2), or None
         when the project has no .forge/production.json — None
@@ -2358,6 +2479,14 @@ class AgentWorker(QThread):
             # argument, so there is no path to fence; the write
             # class (approval gate) is the control.
             return self._export_replay_tool()
+        if name == "load_tool_group":
+            # Surface fix rework (2026-12-22): the group loader
+            # is worker-state too — a group is on for THIS turn
+            # only, keyed by this worker's turn token, and
+            # execute_tool only sees (name, args, workspace).
+            # The loader is read class, so no gate stands here;
+            # the interception only hands the turn over.
+            return self._load_tool_group_tool(args)
         if name in BUILTIN_NAMES:
             containment = self._containment()
             production = self._production()
@@ -2856,7 +2985,8 @@ class AgentWorker(QThread):
         if self._skribe_step(text):
             return True
         failures = [(h, c, o) for h, c, o in
-                    hooks_mod.run_event(self.hooks, "stop", self.workspace) if c != 0]
+                    hooks_mod.run_event(self.hooks, "stop", self.workspace,
+                                        containment_root=self._hook_containment_root()) if c != 0]
         if failures:
             detail = "\n".join(f"[{h.get('command')}] exit {c}\n{o}" for h, c, o in failures)
             self._log("hook_stop_bounce", bounce="plan")
@@ -3573,6 +3703,30 @@ class AgentWorker(QThread):
                 "project's facts are gathered, and the tool becomes "
                 "available again as soon as the pass ends. Read "
                 "what you need, then answer in text.")
+
+    def _toolgroup_refusal(self, name: str) -> str | None:
+        """Surface fix (2026-12-22; per-task rework the same
+        day): the per-call backstop for tool groups, or None
+        when the call may proceed. A tool in a group that is off
+        for this turn is not offered (the front door is
+        _configured_schemas); a call that names one anyway is
+        refused here with the way forward in plain words: turn
+        the group on for this task with load_tool_group first.
+        Grouping off (no app dir handed over) refuses nothing."""
+        if self.toolgroups_app_dir is None:
+            return None
+        group = toolgroups_mod.TOOL_TO_GROUP.get(name)
+        if group is None:
+            return None
+        if group in toolgroups_mod.loaded_groups(
+                self.toolgroups_app_dir, self._turn_token()):
+            return None
+        return (f"Tool '{name}' belongs to the '{group}' tool "
+                "group, which is not on for this task, so it is "
+                "not available. Call load_tool_group with "
+                f"action=load and group={group} to turn it on "
+                "for this task; its tools are offered from the "
+                "next generation and turn off when the task ends.")
 
     def _research_refusal(self, name: str) -> str | None:
         """The per-call backstop for Research's browse verbs, or
@@ -4313,6 +4467,15 @@ class AgentWorker(QThread):
                 result = (f"Tool '{name}' is disabled by the owner "
                           "(Customize → Tools).")
                 self._log("tool_disabled", tool=name)
+            elif (group_refusal := self._toolgroup_refusal(name)) is not None:
+                # Surface fix (2026-12-22): the group backstop —
+                # a call naming a tool whose group is not loaded
+                # arrives here (it was never offered), and is
+                # refused at the same seam as a disabled tool,
+                # before approval, with the way forward named:
+                # load the group first.
+                result = group_refusal
+                self._log("tool_group_block", tool=name)
             elif problem:
                 result = f"Tool error: {problem}" + self._schema_hint(name)
                 self._log("tool_rejected", tool=name, reason=problem)
@@ -4734,6 +4897,12 @@ class AgentWorker(QThread):
             self._offered_schemas = None
             self._offered_fingerprint = None
             self._trimmed_away = []
+            # Surface fix rework (2026-12-22): the turn's tool
+            # groups start OFF (the same reset law): a fresh turn
+            # token is minted, any state an earlier turn of this
+            # reused worker left is cleared with its old token,
+            # and stale turn files are swept.
+            self._begin_toolgroups_turn()
             # Turn timeout (2026-11-13): a fresh turn carries no
             # timed-out flag and no spent generation time.
             self._timed_out = False
@@ -4790,7 +4959,7 @@ class AgentWorker(QThread):
             # the session's previous turn is logged as one (see
             # _record_surface).
             self._record_surface()
-            for hook, code, out in hooks_mod.run_event(self.hooks, "session_start", self.workspace):
+            for hook, code, out in hooks_mod.run_event(self.hooks, "session_start", self.workspace, containment_root=self._hook_containment_root()):
                 self._log("hook", event="session_start", command=str(hook.get("command", ""))[:80], exit=code)
             enter_loop = True
             if self.planning:
@@ -5002,7 +5171,8 @@ class AgentWorker(QThread):
                         continue
                     if stop_bounces < 3:
                         failures = [(h, c, o) for h, c, o in
-                                    hooks_mod.run_event(self.hooks, "stop", self.workspace) if c != 0]
+                                    hooks_mod.run_event(self.hooks, "stop", self.workspace,
+                                                        containment_root=self._hook_containment_root()) if c != 0]
                         if failures:
                             stop_bounces += 1
                             detail = "\n".join(f"[{h.get('command')}] exit {c}\n{o}" for h, c, o in failures)
@@ -5119,6 +5289,13 @@ class AgentWorker(QThread):
                 self._log("ollama_raw_error", detail=str(raw)[:1000])
             self._log("error", error=str(exc)[:300])
             self.failed.emit(str(exc))
+        finally:
+            # Surface fix rework (2026-12-22): however the turn
+            # ends — answer, error, or stop — its tool groups
+            # turn off with it. Clearing the turn token's state
+            # file here is what makes activation per-task rather
+            # than latched.
+            self._end_toolgroups_turn()
 
     def _workspace_snapshot(self) -> dict[str, tuple[int, int]]:
         """relpath -> (mtime_ns, size) for every file in the
@@ -5552,7 +5729,7 @@ class AgentWorker(QThread):
     def _run_pre_tool(self, name: str, args: dict) -> str | None:
         """pre_tool hooks: any non-zero exit blocks the call outright."""
         path = str(args.get("path", args.get("command", "")))
-        for hook, code, out in hooks_mod.run_event(self.hooks, "pre_tool", self.workspace, tool=name, path=path):
+        for hook, code, out in hooks_mod.run_event(self.hooks, "pre_tool", self.workspace, tool=name, path=path, containment_root=self._hook_containment_root()):
             if code != 0:
                 self._log("hook_block", tool=name, command=str(hook.get("command", ""))[:80])
                 return (f"Blocked by your pre_tool hook ({hook.get('command')}):\n{out}"
@@ -5591,12 +5768,12 @@ class AgentWorker(QThread):
                 chunks.append(f"[syntax FAILED] {path}: {mech_err}")
         elif mech_ok is True and tool != "append_file":
             chunks.append(f"[syntax] {path} parses cleanly.")
-        for hook, code, out in hooks_mod.run_event(self.hooks, "post_edit", self.workspace, tool=tool, path=path):
+        for hook, code, out in hooks_mod.run_event(self.hooks, "post_edit", self.workspace, tool=tool, path=path, containment_root=self._hook_containment_root()):
             if out:
                 chunks.append(f"[post_edit hook: {hook.get('command')}] exit {code}\n{out}")
         failed = mech_failed
         for cmd in self.verify_commands:
-            code, out = hooks_mod.run_hook({"event": "verify", "command": cmd}, self.workspace, tool="verify", path=path)
+            code, out = hooks_mod.run_hook({"event": "verify", "command": cmd}, self.workspace, tool="verify", path=path, containment_root=self._hook_containment_root())
             if code != 0:
                 failed = True
                 chunks.append(f"[verify FAILED] $ {cmd} (exit {code})\n{out}")

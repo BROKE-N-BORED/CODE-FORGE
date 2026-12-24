@@ -5,7 +5,7 @@ they belong to. The v1 bug — old threads silently continuing under
 whatever model the dropdown happened to sit on — is fixed by storing
 both and restoring/warning on load.
 """
-import json, sqlite3
+import json, os, shutil, sqlite3
 from pathlib import Path
 
 from . import fileperms, scrub as scrub_mod
@@ -207,3 +207,175 @@ class ConversationStore:
         with self._connect() as db:
             row = db.execute("SELECT model, project FROM conversations WHERE id=?", (conversation_id,)).fetchone()
         return (row["model"], row["project"]) if row else (None, None)
+
+
+#: Suffix for the pre-scrub backups (combined-list C14). The
+#: backups hold the ORIGINAL, unscrubbed text — the completion
+#: message says so and tells the owner to delete them after
+#: verifying, because a backup of a secret is still a secret.
+_PRE_SCRUB_SUFFIX = ".pre-scrub"
+
+
+def _backup_private(path: Path) -> Path:
+    """Copy `path` to `<path>.pre-scrub`, mode 0600. The backup
+    is a byte copy of the original — unscrubbed by design."""
+    backup = Path(str(path) + _PRE_SCRUB_SUFFIX)
+    shutil.copy2(path, backup)
+    fileperms.chmod_private(backup)
+    return backup
+
+
+def _new_redactions(before: str, after: str) -> int:
+    """How many [redacted] markers the scrub ADDED (markers
+    already present in the original are not counted twice)."""
+    return max(0, after.count(scrub_mod.REDACTED)
+               - before.count(scrub_mod.REDACTED))
+
+
+def scrub_history(db_path, log_dir, app_dir=None):
+    """One-time scrub of pre-S2 history (combined-list C14, S2
+    T2): re-run the central scrub over every row of
+    conversations.sqlite3 and every line of the forge-*.jsonl
+    event logs, in place.
+
+    Returns {"redactions": int, "conversations": int,
+    "log_lines": int, "files_changed": [str], "files_backed_up":
+    [str], "errors": [str]} — counts and file NAMES only, never
+    values. A file is backed up (0600, same dir, ".pre-scrub"
+    suffix) and rewritten ONLY when the scrub changes it; a file
+    the scrub leaves byte-identical is untouched, with no backup.
+    The DB rewrite is one transaction: any failure rolls it back,
+    so the database is never left half-scrubbed. One bad file
+    never blocks the rest — its error is recorded by name and
+    the scrub carries on."""
+    result = {"redactions": 0, "conversations": 0, "log_lines": 0,
+              "files_changed": [], "files_backed_up": [], "errors": []}
+    db_path = Path(db_path)
+    if db_path.exists():
+        try:
+            db = sqlite3.connect(db_path, timeout=5.0)
+            db.row_factory = sqlite3.Row
+            try:
+                rows = db.execute(
+                    "SELECT id, title, messages FROM conversations"
+                    ).fetchall()
+            except sqlite3.Error as exc:
+                result["errors"].append(
+                    "conversations.sqlite3 could not be read "
+                    f"({exc})")
+                rows = None
+            if rows is not None:
+                updates = []
+                for row in rows:
+                    old_title = row["title"] or ""
+                    old_messages = row["messages"] or ""
+                    new_title = scrub_mod.scrub_text(
+                        old_title, app_dir=app_dir)
+                    try:
+                        parsed = json.loads(old_messages)
+                        clean = scrub_mod.scrub_obj(
+                            parsed, app_dir=app_dir)
+                        # Re-dump only when the scrub changed a
+                        # VALUE — a blind re-dump would rewrite
+                        # every row on formatting alone.
+                        new_messages = (json.dumps(clean)
+                                        if clean != parsed
+                                        else old_messages)
+                    except (ValueError, TypeError):
+                        # An unparseable row is still a secret
+                        # carrier — scrub the raw text instead of
+                        # skipping it.
+                        new_messages = scrub_mod.scrub_text(
+                            old_messages, app_dir=app_dir)
+                    if (new_title == old_title
+                            and new_messages == old_messages):
+                        continue
+                    count = (_new_redactions(old_title, new_title)
+                             + _new_redactions(old_messages,
+                                               new_messages))
+                    updates.append((new_title, new_messages,
+                                    row["id"], count))
+                if updates:
+                    backup = _backup_private(db_path)
+                    result["files_backed_up"].append(str(backup))
+                    try:
+                        with db:
+                            for new_title, new_messages, row_id, _n \
+                                    in updates:
+                                db.execute(
+                                    "UPDATE conversations SET title=?, "
+                                    "messages=? WHERE id=?",
+                                    (new_title, new_messages, row_id))
+                    except sqlite3.Error as exc:
+                        # The context manager rolled the whole
+                        # rewrite back — the database is intact.
+                        result["errors"].append(
+                            "conversations.sqlite3 could not be "
+                            f"rewritten ({exc}) — no rows were changed")
+                        updates = []
+                    if updates:
+                        result["redactions"] += sum(u[3] for u in updates)
+                        result["conversations"] += len(updates)
+                        result["files_changed"].append(str(db_path))
+            db.close()
+        except Exception as exc:
+            result["errors"].append(
+                f"conversations.sqlite3 could not be scrubbed ({exc})")
+    log_dir = Path(log_dir)
+    if log_dir.is_dir():
+        for path in sorted(log_dir.glob("forge-*.jsonl")):
+            try:
+                raw = path.read_bytes()
+            except OSError as exc:
+                result["errors"].append(
+                    f"{path.name} could not be read ({exc})")
+                continue
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                # surrogateescape round-trips undecodable bytes, so
+                # a rewrite never corrupts a line it did not touch.
+                text = raw.decode("utf-8", errors="surrogateescape")
+            lines = text.splitlines(keepends=True)
+            out = []
+            changed_lines = 0
+            redactions = 0
+            for line in lines:
+                clean = scrub_mod.scrub_text(line, app_dir=app_dir)
+                if clean != line:
+                    changed_lines += 1
+                    redactions += _new_redactions(line, clean)
+                out.append(clean)
+            if not changed_lines:
+                continue
+            try:
+                backup = _backup_private(path)
+            except OSError as exc:
+                result["errors"].append(
+                    f"{path.name} could not be backed up ({exc})")
+                continue
+            result["files_backed_up"].append(str(backup))
+            tmp = path.with_suffix(".jsonl.tmp")
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                             0o600)
+                try:
+                    os.write(fd, "".join(out).encode(
+                        "utf-8", errors="surrogateescape"))
+                finally:
+                    os.close(fd)
+                if os.name == "posix":
+                    os.chmod(tmp, 0o600)
+                tmp.replace(path)
+            except OSError as exc:
+                result["errors"].append(
+                    f"{path.name} could not be rewritten ({exc})")
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                continue
+            result["redactions"] += redactions
+            result["log_lines"] += changed_lines
+            result["files_changed"].append(str(path))
+    return result

@@ -41,6 +41,7 @@ import hashlib
 import hmac
 import json
 import os
+import stat
 import threading
 from pathlib import Path
 
@@ -454,3 +455,101 @@ def migrate_connector_secrets(app_dir, config: dict | None = None) -> dict:
         # retries the file cleanup.
         pass
     return cleaned
+
+
+#: App-dir files whose mode the startup health check (combined-list
+#: C4) expects to be private (0600). The app dir itself expects
+#: 0700. connectors.json is checked for mode when present but is
+#: never flagged for absence — it legitimately does not exist until
+#: the owner configures a connector.
+_HEALTH_PRIVATE_FILES = ("vault.json", "vault.key", "connectors.json",
+                         "settings.json", "conversations.sqlite3")
+
+
+def health_check(app_dir):
+    """One-line vault + app-dir health report (combined-list C4,
+    S2 T3): stat the app dir (expect 0700) and each present private
+    file (expect 0600), and decrypt-check every vault entry.
+
+    Returns {"healthy": bool, "line": str, "problems": [str],
+    "secrets": int, "no_vault": bool}. Never raises: any failure
+    inside the check is itself a reported problem, so the startup
+    caller can log the line and move on. A corrupt entry is named,
+    never silently skipped (S2 W2: one corrupt entry bricks all
+    vault writes — the owner needs to know WHICH one). A fresh
+    install with no Forge state yet is NOT a problem — the line
+    says "No vault yet — nothing stored". A file that should exist
+    on an established install (settings.json, conversations.sqlite3)
+    but does not is named. Mode checks are posix-only."""
+    app_dir = Path(app_dir)
+    problems: list[str] = []
+    secrets = 0
+    try:
+        state_markers = ("vault.json", "vault.key",
+                         "conversations.sqlite3", "settings.json",
+                         "logs")
+        established = any((app_dir / name).exists()
+                          for name in state_markers)
+        if not established:
+            return {"healthy": True,
+                    "line": "No vault yet — nothing stored",
+                    "problems": [], "secrets": 0, "no_vault": True}
+        if os.name == "posix":
+            try:
+                mode = stat.S_IMODE(os.stat(app_dir).st_mode)
+                if mode != 0o700:
+                    problems.append(
+                        f"the data folder is mode {oct(mode)} "
+                        "(expected 0700)")
+            except OSError as exc:
+                problems.append(
+                    f"the data folder could not be checked ({exc})")
+            for name in _HEALTH_PRIVATE_FILES:
+                path = app_dir / name
+                if not path.exists():
+                    continue
+                try:
+                    mode = stat.S_IMODE(os.stat(path).st_mode)
+                except OSError as exc:
+                    problems.append(f"{name} could not be checked ({exc})")
+                    continue
+                if mode != 0o600:
+                    problems.append(
+                        f"{name} is mode {oct(mode)} (expected 0600)")
+        if not (app_dir / "settings.json").exists():
+            problems.append("settings.json is missing")
+        if not (app_dir / "conversations.sqlite3").exists():
+            problems.append("conversations.sqlite3 is missing")
+        vault = Vault(app_dir)
+        vault_exists = vault.vault_path.exists()
+        key_exists = vault.key_path.exists()
+        if vault_exists and not key_exists:
+            problems.append(
+                "vault.key is missing — the vault cannot be read")
+        elif vault_exists:
+            try:
+                names = vault.names()
+            except VaultError:
+                problems.append(
+                    "vault.json is corrupt — refusing to read it")
+                names = None
+            if names is not None:
+                for name in names:
+                    try:
+                        vault.get(name)
+                        secrets += 1
+                    except VaultError:
+                        problems.append(
+                            f"vault entry '{name}' is corrupt "
+                            "(failed its integrity check)")
+    except Exception as exc:  # the check itself must never raise
+        problems.append(f"the health check itself failed ({exc})")
+    if problems:
+        return {"healthy": False,
+                "line": "Vault health: " + "; ".join(problems),
+                "problems": problems, "secrets": secrets,
+                "no_vault": False}
+    noun = "secret" if secrets == 1 else "secrets"
+    return {"healthy": True,
+            "line": f"Vault healthy — {secrets} {noun} stored",
+            "problems": [], "secrets": secrets, "no_vault": False}

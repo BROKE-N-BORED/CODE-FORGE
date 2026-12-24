@@ -32,6 +32,22 @@ Design rules this module keeps:
     missing file, an unreadable PDF are problems on the pack,
     named in plain words (U32), never a broken turn.
 
+Branch 2 (2026-11-21): a project carries its own modules in its
+own folder. The editable sources are plain markdown in the
+project's .forge/docs/ (soul.md, memory.md, rules.md,
+design-philosophy.md, alongside the project's instructions.md and
+its sources/ library); the generated PDFs and the project manifest
+live in .forge/modules/, in this module's manifest format, entries
+carrying source "project". One loader serves both stores inside
+ONE shared budget slice, and project modules win ties (the most
+specific knowledge first). Isolation is structural: a project's
+store is only ever consulted when that project is the open one,
+so its modules cannot load in another project or in a
+project-less chat. The scaffold that seeds the docs is generated
+from the project's real design plan and task list (see
+generate_project_scaffold); Project Memory is self-updating
+(record_project_memory refreshes its PDF in the same operation).
+
 Qt-free: the only Qt touchpoint is the app's own markdown-to-PDF
 conversion (forge/converting.py), called lazily at render time,
 inside the app process where Qt already lives.
@@ -43,6 +59,7 @@ import json
 import os
 import re
 import shutil
+from datetime import date
 from pathlib import Path
 
 from . import context as context_mod
@@ -69,6 +86,13 @@ BUNDLED_SEED_NAME = "modules.json"
 SOURCE_BUNDLED = "bundled"
 SOURCE_USER = "user"
 SOURCE_SELF = "self"
+SOURCE_PROJECT = "project"
+
+# Branch 2: the project store lives in the project's own .forge
+# area (forge/projects.py FORGE_DIR), sources in its docs folder.
+PROJECT_FORGE_DIRNAME = ".forge"
+PROJECT_DOCS_DIRNAME = "docs"
+PROJECT_RENDER_SRC_DIRNAME = "render-src"
 
 # Selection scoring: mode match is the strong signal, keyword hits
 # in the latest user message are weak and capped.
@@ -466,6 +490,18 @@ def set_enabled(app_dir, entry_id, enabled) -> bool:
     return changed
 
 
+def module_enabled(app_dir, entry_id):
+    """One entry's enabled flag: True or False, or None when the
+    store has no such entry (or its list cannot be read)."""
+    entries, problems = load_manifest(app_dir)
+    if problems:
+        return None
+    for entry in entries:
+        if entry["id"] == entry_id:
+            return bool(entry.get("enabled", True))
+    return None
+
+
 # --- self modules (generated views of the living stores) ---------------
 
 _LIST_MARKER_RE = re.compile(r"^([ ]{0,3})([-*+])( )", re.M)
@@ -494,15 +530,18 @@ def _render_source(markdown_text: str) -> str:
     return text
 
 
-def render_markdown_pdf(app_dir, entry_id, markdown_text):
+def render_markdown_pdf(app_dir, entry_id, markdown_text,
+                        src_dirname=SELF_SRC_DIRNAME):
     """Render markdown to the module's PDF with the app's own
     markdown-to-PDF path. The render source is kept beside the
-    store (self-src/) so the owner can see exactly what the view
-    was rendered from. Writes to a temp PDF and replaces, so a
-    failed render never tears the live file. Raises on failure;
-    the caller reports it as a problem and keeps the old view."""
+    store (self-src/ for the app store, render-src/ for a project
+    store, whose canonical sources live in its docs folder) so
+    the owner can see exactly what the view was rendered from.
+    Writes to a temp PDF and replaces, so a failed render never
+    tears the live file. Raises on failure; the caller reports
+    it as a problem and keeps the old view."""
     folder = store_dir(app_dir)
-    src_dir = folder / SELF_SRC_DIRNAME
+    src_dir = folder / src_dirname
     src_dir.mkdir(parents=True, exist_ok=True)
     src = src_dir / f"{entry_id}.md"
     src.write_text(_render_source(markdown_text), encoding="utf-8")
@@ -642,43 +681,24 @@ def latest_user_text(messages) -> str:
     return ""
 
 
-def assemble_pack(app_dir, mode, messages, num_ctx, self_sources=None,
-                  bundled_dir=None):
-    """Select and load this turn's modules. Returns a pack dict:
-    {text, tokens, loaded, skipped, problems} — text is the one
-    delimited block to inject ("" when nothing loaded), loaded
-    the titles that rode, skipped a list of (title, reason) for
-    every module that did not, problems plain-words notes about
-    anything unreadable (U32). Never raises."""
-    pack = {"text": "", "tokens": 0, "loaded": [], "skipped": [],
-            "problems": []}
-    try:
-        _entries, ensure_problems = ensure_store(app_dir, bundled_dir)
-        pack["problems"].extend(ensure_problems)
-        if self_sources is not None:
-            pack["problems"].extend(
-                refresh_self_modules(app_dir, self_sources))
-        entries, problems = load_manifest(app_dir)
-        pack["problems"].extend(problems)
-    except Exception as exc:  # a broken store never breaks a turn
-        pack["problems"].append(
-            f"Knowledge modules were unavailable this turn ({exc}).")
-        return pack
-    mode = str(mode or "").strip().lower()
-    user_text = latest_user_text(messages)
-    user_lower = user_text.lower()
-    try:
-        budget = int(num_ctx or 0)
-    except Exception:
-        budget = 0
-    slice_tokens = int(budget * MODPDF_BUDGET_FRACTION)
+def _store_candidates(store_root, entries, mode, user_lower, pack,
+                      store_rank):
+    """One store's loadable candidates for this turn. Appends
+    the store's skips (with their plain-words reasons) and
+    problems to the pack as it goes. A candidate is
+    (group, -score, store_rank, index, entry, segment, cost):
+    group and score are branch 1's ordering (always first, then
+    standing, then relevance), and store_rank breaks ties
+    between stores — the project store ranks 0, the global store
+    1, so on an exact tie the project's module loads first (the
+    most specific knowledge in the room)."""
     candidates = []
     for index, entry in enumerate(entries):
         title = entry["title"]
         if not entry.get("enabled", True):
             pack["skipped"].append((title, "turned off in Customize"))
             continue
-        got = extract_module(app_dir, entry)
+        got = extract_module(store_root, entry)
         if got["problem"]:
             pack["problems"].append(got["problem"])
             pack["skipped"].append(
@@ -707,12 +727,70 @@ def assemble_pack(app_dir, mode, messages, num_ctx, self_sources=None,
                 (title, "not relevant to this turn"))
             continue
         segment = f"## {title}\n{text}"
-        candidates.append((group, -score, index, entry, segment,
-                             context_mod.estimate_text(segment)))
-    candidates.sort(key=lambda c: (c[0], c[1], c[2]))
+        candidates.append((group, -score, store_rank, index, entry,
+                           segment,
+                           context_mod.estimate_text(segment)))
+    return candidates
+
+
+def assemble_pack(app_dir, mode, messages, num_ctx, self_sources=None,
+                  bundled_dir=None, project_root=None):
+    """Select and load this turn's modules. Returns a pack dict:
+    {text, tokens, loaded, skipped, problems} — text is the one
+    delimited block to inject ("" when nothing loaded), loaded
+    the titles that rode, skipped a list of (title, reason) for
+    every module that did not, problems plain-words notes about
+    anything unreadable (U32). Never raises.
+
+    One loader, two stores (branch 2): when project_root names
+    the open project, that project's own store joins the global
+    store inside the SAME budget slice, and project modules win
+    ties. With no project_root, no project store is consulted at
+    all — a project's modules can only ever load while that
+    project is open."""
+    pack = {"text": "", "tokens": 0, "loaded": [], "skipped": [],
+            "problems": []}
+    try:
+        _entries, ensure_problems = ensure_store(app_dir, bundled_dir)
+        pack["problems"].extend(ensure_problems)
+        if self_sources is not None:
+            pack["problems"].extend(
+                refresh_self_modules(app_dir, self_sources))
+        entries, problems = load_manifest(app_dir)
+        pack["problems"].extend(problems)
+    except Exception as exc:  # a broken store never breaks a turn
+        pack["problems"].append(
+            f"Knowledge modules were unavailable this turn ({exc}).")
+        return pack
+    mode = str(mode or "").strip().lower()
+    user_text = latest_user_text(messages)
+    user_lower = user_text.lower()
+    try:
+        budget = int(num_ctx or 0)
+    except Exception:
+        budget = 0
+    slice_tokens = int(budget * MODPDF_BUDGET_FRACTION)
+    candidates = _store_candidates(app_dir, entries, mode, user_lower,
+                                   pack, store_rank=1)
+    if project_root:
+        try:
+            pack["problems"].extend(
+                refresh_project_modules(project_root))
+            p_area = project_area(project_root)
+            p_entries, p_problems = load_manifest(p_area)
+            pack["problems"].extend(p_problems)
+            candidates += _store_candidates(
+                p_area, p_entries, mode, user_lower, pack,
+                store_rank=0)
+        except Exception as exc:  # a broken project store neither
+            # breaks the turn nor blocks the global modules
+            pack["problems"].append(
+                f"The open project's modules were unavailable this "
+                f"turn ({exc}).")
+    candidates.sort(key=lambda c: (c[0], c[1], c[2], c[3]))
     used = 0
     segments = []
-    for _group, _neg, _index, entry, segment, cost in candidates:
+    for _group, _neg, _rank, _index, entry, segment, cost in candidates:
         title = entry["title"]
         if used + cost <= slice_tokens:
             segments.append(segment)
@@ -733,3 +811,399 @@ def assemble_pack(app_dir, mode, messages, num_ctx, self_sources=None,
         pack["text"] = block
         pack["tokens"] = context_mod.estimate_text(block)
     return pack
+
+
+# --- project modules (branch 2) ------------------------------------
+#
+# A project's store roots at its .forge area: every store function
+# above takes a root and works under <root>/modules, so the global
+# store (root = APP_DIR) and a project store (root = the project's
+# .forge) share the manifest, extraction, cache and render code
+# unchanged. Only the wanted-set builder and the scaffold are new.
+
+#: The four named project docs: key -> manifest metadata. The
+#: titles are Joshua's names for them (2026-11-21). Memory and
+#: Rules are standing (they carry the project's state and its
+#: binding constraints); Soul and Design Philosophy load by
+#: relevance like any other module.
+PROJECT_DOC_SPECS = {
+    "soul": {
+        "title": "Project Soul",
+        "about": "What this project is and why it exists, from "
+                 "its design plan.",
+        "modes": "all",
+        "keywords": ["soul", "purpose", "project", "about",
+                     "overview", "identity", "goal", "mission"],
+        "standing": False},
+    "memory": {
+        "title": "Project Memory",
+        "about": "The project's own memory: its task list, "
+                 "decisions and progress, kept up to date as "
+                 "work lands.",
+        "modes": "all",
+        "keywords": ["memory", "status", "progress", "decided",
+                     "decision", "decisions", "history", "state",
+                     "tasks", "stand", "where"],
+        "standing": True},
+    "rules": {
+        "title": "Project Rules",
+        "about": "The rules this project works under, from its "
+                 "design plan: what is out of scope, what is "
+                 "assumed, what done means.",
+        "modes": ["plan", "review", "code", "architect"],
+        "keywords": ["rule", "rules", "constraint", "constraints",
+                     "scope", "allowed", "never", "must"],
+        "standing": True},
+    "design-philosophy": {
+        "title": "Project Design Philosophy",
+        "about": "How this project should look and feel, from "
+                 "its design document.",
+        "modes": ["design", "architect", "code", "write"],
+        "keywords": ["design", "philosophy", "look", "style",
+                     "feel", "principles", "visual"],
+        "standing": False},
+}
+
+_PROJECT_INSTRUCTIONS_SPEC = {
+    "title": "Project Instructions",
+    "about": "The owner's own instructions for this project "
+             "(.forge/instructions.md).",
+    "modes": "all",
+    "keywords": ["instructions", "behave", "behavior", "style",
+                 "conventions"],
+    "standing": True}
+
+_PROJECT_SOURCE_SUFFIXES = (".pdf", ".md", ".txt")
+
+
+def project_area(project_root) -> Path:
+    """The project's .forge area: the project store's root, the
+    same role APP_DIR plays for the global store."""
+    return Path(project_root) / PROJECT_FORGE_DIRNAME
+
+
+def project_docs_dir(project_root) -> Path:
+    return project_area(project_root) / PROJECT_DOCS_DIRNAME
+
+
+def _project_wanted(project_root):
+    """The project store's complete current wanted set:
+    {entry_id: spec}, a spec carrying title/about/modes/
+    keywords/standing plus either "markdown" (rendered to a PDF
+    view) or "pdf_bytes" (a source PDF, copied in). Sources of
+    truth, in order: the four docs in .forge/docs/, the project's
+    instructions.md (when it carries real body text, not only
+    its comment template), and the readable files in the
+    project's sources library. Anything unreadable is simply
+    absent; the sync below removes its stale view."""
+    root = Path(project_root)
+    area = project_area(root)
+    wanted = {}
+    docs = area / PROJECT_DOCS_DIRNAME
+    for key, spec in PROJECT_DOC_SPECS.items():
+        try:
+            markdown = (docs / f"{key}.md").read_text(
+                encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not markdown.strip():
+            continue
+        entry = dict(spec)
+        entry["markdown"] = markdown
+        wanted[f"project-{key}"] = entry
+    try:
+        raw = (area / "instructions.md").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        raw = ""
+    body = "\n".join(line for line in raw.splitlines()
+                     if not line.startswith("#")).strip()
+    if body:
+        entry = dict(_PROJECT_INSTRUCTIONS_SPEC)
+        entry["markdown"] = raw
+        wanted["project-instructions"] = entry
+    base = area / "sources"
+    if base.is_dir():
+        for path in sorted(base.rglob("*")):
+            if not path.is_file():
+                continue
+            if path.name.lower() == "prompt.md":
+                # A folder's PROMPT.md is its rule sheet, not a
+                # library source: it already rides live through
+                # the folder-prompt path (forge/projects.py).
+                continue
+            suffix = path.suffix.lower()
+            if suffix not in _PROJECT_SOURCE_SUFFIXES:
+                continue
+            rel = str(path.relative_to(base))
+            entry_id = "project-src-" + _slug(
+                rel.rsplit(".", 1)[0])
+            if entry_id in wanted:
+                continue  # a name collision: the first file wins
+            words = [w for w in re.split(r"[^a-z0-9]+",
+                                         rel.lower()) if len(w) >= 3]
+            entry = {
+                "title": f"Project source: {rel}",
+                "about": "A source file in this project's "
+                         "library (.forge/sources).",
+                "modes": "all",
+                "keywords": ["source", "sources", "reference"]
+                + words,
+                "standing": False}
+            try:
+                if suffix == ".pdf":
+                    entry["pdf_bytes"] = path.read_bytes()
+                else:
+                    entry["markdown"] = path.read_text(
+                        encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if entry.get("markdown") is not None \
+                    and not entry["markdown"].strip():
+                continue
+            wanted[entry_id] = entry
+    return wanted
+
+
+def refresh_project_modules(project_root):
+    """Bring the project's module views in line with its current
+    sources (the refresh_self_modules pattern, project-scoped).
+    A changed source re-renders or re-copies its PDF (the
+    extraction cache key changes with the bytes, so the new text
+    is what loads); a source that went away loses its module; a
+    failed render keeps the previous view and reports a problem.
+    The owner's enabled toggles survive. Returns plain-words
+    problems (possibly empty). Never raises."""
+    problems = []
+    if not project_root:
+        return problems
+    root = Path(project_root)
+    area = project_area(root)
+    try:
+        ensure_store(area)
+        entries, load_problems = load_manifest(area)
+    except Exception as exc:
+        return [f"The project modules list could not be read "
+                f"({exc})."]
+    problems.extend(load_problems)
+    wanted = _project_wanted(root)
+    by_id = {e["id"]: e for e in entries}
+    changed = False
+    for entry in list(entries):
+        if entry.get("source") == SOURCE_PROJECT \
+                and entry["id"] not in wanted:
+            entries.remove(entry)
+            by_id.pop(entry["id"], None)
+            changed = True
+            try:
+                target = store_dir(area) / entry["file"]
+                if target.is_file():
+                    target.unlink()
+            except OSError:
+                pass
+    for entry_id, spec in wanted.items():
+        if "pdf_bytes" in spec:
+            digest = hashlib.sha256(spec["pdf_bytes"]).hexdigest()
+        else:
+            digest = hashlib.sha256(
+                spec["markdown"].encode("utf-8")).hexdigest()
+        entry = by_id.get(entry_id)
+        pdf_ok = entry is not None and (
+            store_dir(area) / entry["file"]).is_file()
+        if entry is not None and entry.get("source_hash") == digest \
+                and pdf_ok:
+            for key in ("title", "about", "modes", "keywords",
+                        "standing"):
+                if entry.get(key) != spec[key]:
+                    entry[key] = spec[key]
+                    changed = True
+            continue
+        try:
+            if "pdf_bytes" in spec:
+                folder = store_dir(area)
+                folder.mkdir(parents=True, exist_ok=True)
+                tmp = folder / f"{entry_id}.pdf.tmp"
+                tmp.write_bytes(spec["pdf_bytes"])
+                os.replace(tmp, folder / f"{entry_id}.pdf")
+            else:
+                render_markdown_pdf(
+                    area, entry_id, spec["markdown"],
+                    src_dirname=PROJECT_RENDER_SRC_DIRNAME)
+        except Exception as exc:
+            problems.append(
+                f"The module view for '{spec['title']}' could "
+                f"not be refreshed ({exc}); the previous view is "
+                "still in place.")
+            continue
+        fresh = _normalize_entry({
+            "id": entry_id, "file": f"{entry_id}.pdf",
+            "title": spec["title"], "about": spec["about"],
+            "modes": spec["modes"], "keywords": spec["keywords"],
+            "always": False,
+            "enabled": entry["enabled"] if entry else True,
+            "kind": "knowledge", "source": SOURCE_PROJECT,
+            "standing": bool(spec["standing"])})
+        fresh["source_hash"] = digest
+        fresh["workspace"] = str(root)
+        if entry is None:
+            entries.append(fresh)
+        else:
+            entries[entries.index(entry)] = fresh
+        by_id[entry_id] = fresh
+        changed = True
+    if changed:
+        try:
+            save_manifest(area, entries)
+        except OSError as exc:
+            problems.append(
+                f"The project modules list could not be saved "
+                f"({exc}).")
+    return problems
+
+
+def _collapse(text: str) -> str:
+    """A document section as one compact line: the plan's own
+    words, whitespace folded. The scaffold's compact style is
+    structural: short headed lines and the plan's own lists, not
+    rewritten shorthand."""
+    return " ".join(str(text or "").split())
+
+
+def generate_project_scaffold(project_root, plan_text="",
+                              design_text="", architect_text="",
+                              project_name=""):
+    """Seed the project's doc sources from its real design plan
+    and task list. Soul takes the plan's Goal; Rules its Out of
+    scope, Assumptions and Success criteria; Design Philosophy
+    the design document's Look & feel (or the architect
+    document's Decisions); Memory the plan's Goal and its Steps
+    as the task list. Seed-only: a doc that already exists is
+    never overwritten, and a doc whose source sections are
+    absent is not created at all (no boilerplate). Returns
+    (created_keys, problems); rendering the PDFs is the
+    refresh's job, run here when anything was created."""
+    created, problems = [], []
+    root = Path(project_root)
+    docs = project_docs_dir(root)
+    name = project_name or root.name
+    from . import modes as modes_mod
+    from . import planning as planning_mod
+    plan = plan_text or ""
+    goal = modes_mod.section_body(plan, "Goal") if plan else None
+
+    def missing(key):
+        return not (docs / f"{key}.md").exists()
+
+    def write(key, text):
+        try:
+            docs.mkdir(parents=True, exist_ok=True)
+            (docs / f"{key}.md").write_text(text, encoding="utf-8")
+            created.append(key)
+        except OSError as exc:
+            problems.append(
+                f"The project doc '{key}' could not be written "
+                f"({exc}).")
+
+    if goal and goal.strip() and missing("soul"):
+        write("soul", f"# Project Soul: {name}\n\n"
+                      f"Purpose: {_collapse(goal)}\n")
+    if plan and missing("rules"):
+        chunks = []
+        for section in ("Out of scope", "Assumptions",
+                        "Success criteria"):
+            body = modes_mod.section_body(plan, section)
+            if body and body.strip():
+                chunks.append(f"## {section}\n{body.strip()}")
+        if chunks:
+            write("rules", f"# Project Rules: {name}\n\n"
+                           + "\n\n".join(chunks) + "\n")
+    if missing("design-philosophy"):
+        body, heading = None, None
+        if design_text:
+            body = modes_mod.section_body(design_text, "Look & feel")
+            heading = "Look and feel"
+        if not (body and body.strip()) and architect_text:
+            body = modes_mod.section_body(architect_text,
+                                          "Decisions")
+            heading = "Decisions"
+        if body and body.strip():
+            write("design-philosophy",
+                  f"# Project Design Philosophy: {name}\n\n"
+                  f"## {heading}\n{body.strip()}\n")
+    if plan and missing("memory"):
+        chunks = [f"# Project Memory: {name}",
+                  f"Started: {date.today().isoformat()}"]
+        if goal and goal.strip():
+            chunks.append(f"Goal: {_collapse(goal)}")
+        steps = planning_mod.extract_steps(plan) or []
+        if steps:
+            chunks.append(
+                "## Task list from the plan\n"
+                + "\n".join(f"- [ ] {step}" for step in steps))
+        chunks.append("## Log")
+        write("memory", "\n\n".join(chunks) + "\n")
+    if created:
+        problems.extend(refresh_project_modules(root))
+    return created, problems
+
+
+def seed_creation_memory(project_root):
+    """Seed Project Memory when a project is created, from the
+    project's own record (name, type, creation date in its
+    settings). At creation there is no plan yet, so Soul, Rules
+    and Design Philosophy wait for real plan and design content
+    rather than being filled with template text. Seed-only.
+    Returns True when the memory source was written."""
+    root = Path(project_root)
+    area = project_area(root)
+    target = area / PROJECT_DOCS_DIRNAME / "memory.md"
+    if target.exists():
+        return False
+    ptype, created = "generic", date.today().isoformat()
+    try:
+        data = json.loads((area / "settings.json").read_text(
+            encoding="utf-8"))
+        if isinstance(data, dict):
+            ptype = str(data.get("project_type") or ptype)
+            created = str(data.get("created") or created)
+    except Exception:
+        pass
+    text = (f"# Project Memory: {root.name}\n\n"
+            f"Created: {created}\nType: {ptype}\n\n"
+            f"## Log\n\n"
+            f"- {date.today().isoformat()}: Project created in "
+            "Code Forge.\n")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    except OSError:
+        return False
+    refresh_project_modules(root)
+    return True
+
+
+def record_project_memory(project_root, title, body):
+    """Record one decision or progress note in the project's
+    memory: append a dated entry to .forge/docs/memory.md and
+    refresh the Project Memory module view in the same
+    operation, so the next turn (and the next chat) reads it.
+    Returns plain-words problems (possibly empty)."""
+    root = Path(project_root)
+    target = project_docs_dir(root) / "memory.md"
+    stamp = date.today().isoformat()
+    entry_text = (f"## {stamp}: {str(title or 'Note').strip()}\n\n"
+                  f"{str(body or '').strip()}\n")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            current = target.read_text(
+                encoding="utf-8", errors="replace")
+            text = current.rstrip() + "\n\n" + entry_text
+        else:
+            text = (f"# Project Memory: {root.name}\n\n## Log\n\n"
+                    + entry_text)
+        target.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        return [f"The project memory could not be updated "
+                f"({exc})."]
+    return refresh_project_modules(root)

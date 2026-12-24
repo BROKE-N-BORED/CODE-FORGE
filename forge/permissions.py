@@ -72,7 +72,25 @@ BUILTIN_CLASSES = {"list_directory": "read", "read_file": "read",
                    # write class — approval gated, and (with no
                    # name in any mode's allowlist) offered in Code
                    # mode only.
-                   "export_replay": "write"}
+                   "export_replay": "write",
+                   # GUI control Item 1 (2026-12-21): gui_status
+                   # is the Observe class of the GUI-control map —
+                   # it reads the accessibility tree and changes
+                   # nothing, so it is read class: offered in
+                   # every mode, never approval gated.
+                   "gui_status": "read",
+                   # Surface fix rework (2026-12-22, Joshua's
+                   # correction): the tool-group loader is read
+                   # class. Turning a group on only widens the
+                   # OFFER for the current task; every tool in
+                   # the group still faces its own class and
+                   # approval when actually called. The first
+                   # build left the loader at the default write
+                   # class, so calling a group on popped an
+                   # approval dialog — a second lock on an empty
+                   # room. As plumbing it never prompts, the
+                   # same way gui_status never does.
+                   "load_tool_group": "read"}
 MODES = ("code", "plan", "design", "architect", "review", "ask",
          "write", "research")
 

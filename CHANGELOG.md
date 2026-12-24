@@ -1,5 +1,20 @@
 # Changelog
 
+## v2.8 - 2026-12-24
+
+The local engine moves inside the app, projects get their own modules, and tools are called on only when a task needs them.
+
+- One download, engine inside: the Fyrn engine now ships inside Code Forge and runs your local models itself. A separate engine install is no longer needed. Models live in the app data folder, not the program folder, and models already sitting in an Ollama store on the machine are found and used as they are.
+- The Models window has a downloads section: pulls resume where they stopped, every finished file is hash checked, and stopping a download keeps the partial file. The built-in model list is still being filled in, so a roster model can show as not available for download yet; models you already have work today.
+- If a standalone Fyrn bridge is already running on the machine, Code Forge uses it, and a model that is busy there is never silently rerun here. Sampling controls that the engine cannot take yet are labelled honestly in the Models window.
+- Projects carry their own modules now: Project Soul, Project Memory, Project Rules, and Project Design Philosophy, generated from the project's own plan and design documents and refreshed when those sources change. A project scaffold is written from the real plan, never from boilerplate, and project instructions ride as a module of their own. The Modules tab in Customize shows the open project's modules next to the app-wide ones, and one shared budget covers both sets.
+- Tools are called on per task: a fresh chat now offers 17 core tools instead of all 46, and the rest sit in groups the agent turns on when a task needs them. A group stays on only for that task and turns off when the task ends; nothing stays on between tasks, and turning a group on never asks for approval. Every tool still faces its own permission check when it is actually called. A fresh chat now fills about 43 percent of the window instead of about 85 percent.
+- New read-only tool, gui_status: it reports what desktop control can see on this machine, the session type, which running apps publish their controls, and which do not, with the likely reasons in plain words. It changes nothing and needs no approval.
+- Maintenance review now shows a real per-file diff for each candidate, with a plain-words reason when a side cannot be shown (missing, too large, unreadable, or binary).
+- Project hooks are contained for real: a hook command that would escape its containment is refused before it runs, at every call site. The trust question for project hooks can no longer stack on top of itself.
+- Phone deck honesty and safety: the deck link warning says plainly what sharing the link means, everything the deck pushes to the phone is scrubbed for secrets first, failed sign-in attempts are counted per address with an alert after five inside a minute, and the panel shows the session total.
+- The vault is health checked at startup, and the result shows in the Privacy window. Old conversation history can be scrubbed for secrets in one pass, with a backup taken first; the app offers it once and the menu entry stays.
+
 ## v2.7 - 2026-11-21
 
 Modular PDF knowledge system, branch 1.

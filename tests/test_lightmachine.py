@@ -19,6 +19,7 @@ Covered, with fake clients/transports throughout (no real Ollama):
 - the tester seat, the bench, the Watch seat thread and the
   browser vision seat all route through the same rules.
 """
+import io
 import json
 import os
 import sys
@@ -281,23 +282,35 @@ class ResidencyHelperTests(unittest.TestCase):
         self.assertEqual(client3.calls, [])  # provider: never called
 
     def test_unload_via_generate_payload(self):
+        # Fyrn embed: the unload idiom rides the bridge only
+        # when the backend probe answers for Fyrn — the fake
+        # transport answers the probe (root text + version)
+        # and captures the /api/generate payload as before.
         from forge.ollama_client import OllamaClient
         captured = {}
 
         class _Resp:
+            def __init__(self, body):
+                self._buf = io.BytesIO(body)
+
             def __enter__(self):
                 return self
 
             def __exit__(self, *a):
                 return False
 
-            def read(self):
-                return b"{}"
+            def read(self, size=-1):
+                return self._buf.read(size)
 
         def fake_urlopen(req, timeout=None):
-            captured["url"] = req.full_url
-            captured["payload"] = json.loads(req.data.decode())
-            return _Resp()
+            url = req.full_url
+            if url.endswith("/api/generate"):
+                captured["url"] = url
+                captured["payload"] = json.loads(req.data.decode())
+                return _Resp(b"{}")
+            if url.endswith("/api/version"):
+                return _Resp(b'{"version": "0.11"}')
+            return _Resp(b"Fyrn bridge is running.")
 
         client = OllamaClient("http://127.0.0.1:11434")
         with mock.patch("urllib.request.urlopen", fake_urlopen):
@@ -671,7 +684,7 @@ class UnloadAllModelsTests(unittest.TestCase):
         self.assertEqual(line, "No models were loaded.")
         line, _lines = self._verb(
             _UnloadAllClient(ps_error=RuntimeError("down")))
-        self.assertIn("couldn't reach Ollama", line)
+        self.assertIn("the local engine didn't answer", line)
 
     def test_models_window_has_the_button(self):
         _app()

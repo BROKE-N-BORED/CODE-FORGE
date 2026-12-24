@@ -1,26 +1,38 @@
-"""Regression tests for the llama-server start-timeout fix
-(owner-PC find, 2026-11-11): during a Research turn the bench died
-with a raw "Agent error" dialog — "Ollama returned HTTP 500:
-{"error":"timed out waiting for llama-server to start - "}". Ollama
-had tried to start the model's runner process and given up waiting:
-a transient cold-start failure on the owner's hard-drive machine,
-most likely while the disk was busy loading or swapping models.
-Nothing was written or lost; the turn simply died.
+"""The llama-server start-timeout fix, after the Fyrn embed
+(2026-11-25): the retry is RETIRED, and these tests pin what
+replaced it.
 
-The fix, mirroring the RATELIMITFIX pattern: OllamaClient.chat_stream
-retries that one error exactly once after a short pause (only when
-no chunk was emitted yet — a start timeout precedes every token, and
-partial output is never replayed), the client's retry hook files a
-plain line in the worker's session log, and when the retry also
-fails the surfaced message is one plain-language line with the raw
-Ollama body preserved on OllamaError.raw (the worker files it as
-ollama_raw_error, as it already does for friendly errors). The
-ProviderClient facade forwards the hook to its local client and its
-error scrubber maps the same text to the same words. Every other
-error keeps its existing single-attempt behavior and wording.
+History: on the owner's PC (2026-11-11) a Research turn died with
+a raw "Ollama returned HTTP 500: timed out waiting for
+llama-server to start" — Ollama's runner process had failed to
+start in time, so OllamaClient.chat_stream retried that one
+error exactly once, filed a session-log line through a hook, and
+surfaced one plain message with the raw body preserved.
 
-Offline: a scripted urllib.request.urlopen transport, like
-test_providers_ratelimit.py.
+The embed removes the failure mode itself: there is no runner
+process to start. The local engine runs in-process (a load
+either fits or is refused in plain words before it starts), and
+the bridge transport talks to Fyrn, whose 500s are fit refusals
+and broken files — errors a blind retry cannot fix and must
+never hide. So:
+
+- a bridge 500 is raised ONCE, plainly: the shared friendly
+  mapping still turns the old start-timeout body into the plain
+  START_TIMEOUT_MESSAGE (the ProviderClient facade's error
+  scrubber keeps mapping the same text to the same words for
+  provider errors), Fyrn's own error text surfaces as-is
+  otherwise, and the raw body rides on OllamaError.raw either
+  way (the worker files it as ollama_raw_error);
+- the client carries no start-retry hook or delay any more —
+  the worker wires its hook only under hasattr, so nothing is
+  wired, and no model_start_retry line is ever filed;
+- every other behavior is unchanged: a chunk already seen is
+  never replayed, the Note 26 template wording survives, and a
+  mid-stream failure surfaces once.
+
+Offline: a scripted urllib.request.urlopen transport that
+answers the client's backend probe as Fyrn (the only HTTP
+transport the embed has), like test_providers_ratelimit.py.
 """
 
 import io
@@ -67,6 +79,23 @@ def _done_line():
                         "eval_count": 2}) + "\n").encode("utf-8")
 
 
+class _ProbeResponse:
+    """A urlopen result for the probe's small reads: read()
+    under a size, context manager."""
+
+    def __init__(self, body):
+        self._buf = io.BytesIO(body)
+
+    def read(self, size=-1):
+        return self._buf.read(size)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
 class _StreamResponse:
     """A urlopen result: context manager + NDJSON line iterator,
     optionally raising a scripted error after its lines."""
@@ -89,41 +118,45 @@ class _StreamResponse:
 
 
 class _ScriptedTransport:
-    """urlopen replacement playing a fixed list of behaviors:
-    ("error", code, body) raises at open; ("stream", [chunks])
-    streams; ("stream_error", [chunks], code, body) streams then
-    raises mid-iteration."""
+    """urlopen replacement: the backend probe is answered as
+    Fyrn (root text + version), and /api/chat plays a fixed
+    list of behaviors: ("error", code, body) raises at open;
+    ("stream", [chunks]) streams; ("stream_error", [chunks],
+    code, body) streams then raises mid-iteration. chat_calls
+    counts only the /api/chat attempts — the number the
+    no-retry contract pins."""
 
     def __init__(self, behaviors):
         self.behaviors = list(behaviors)
-        self.calls = 0
+        self.chat_calls = 0
 
     def __call__(self, request, timeout=None):
-        self.calls += 1
-        # The final behavior repeats if a consumer asks again (a
-        # full turn runs more generations than a unit test scripts);
-        # the call count is what pins attempt numbers.
-        behavior = (self.behaviors.pop(0) if len(self.behaviors) > 1
-                    else self.behaviors[0])
-        kind = behavior[0]
-        if kind == "error":
-            raise _http_error(behavior[1], behavior[2])
-        if kind == "stream":
-            return _StreamResponse(
-                [_chunk_line(c) for c in behavior[1]] + [_done_line()])
-        if kind == "stream_error":
-            return _StreamResponse(
-                [_chunk_line(c) for c in behavior[1]],
-                error=_http_error(behavior[2], behavior[3]))
-        raise AssertionError(f"unknown behavior {kind!r}")
+        url = getattr(request, "full_url", request)
+        if url.endswith("/api/version"):
+            return _ProbeResponse(b'{"version": "0.11"}')
+        if url.endswith("/api/chat"):
+            self.chat_calls += 1
+            behavior = (self.behaviors.pop(0)
+                        if len(self.behaviors) > 1
+                        else self.behaviors[0])
+            kind = behavior[0]
+            if kind == "error":
+                raise _http_error(behavior[1], behavior[2])
+            if kind == "stream":
+                return _StreamResponse(
+                    [_chunk_line(c) for c in behavior[1]]
+                    + [_done_line()])
+            if kind == "stream_error":
+                return _StreamResponse(
+                    [_chunk_line(c) for c in behavior[1]],
+                    error=_http_error(behavior[2], behavior[3]))
+            raise AssertionError(f"unknown behavior {kind!r}")
+        # The root probe.
+        return _ProbeResponse(b"Fyrn bridge is running.")
 
 
-def _client(hook=None):
-    client = OllamaClient("http://127.0.0.1:11434")
-    client.start_retry_delay = 0
-    if hook is not None:
-        client.on_start_retry = hook
-    return client
+def _client():
+    return OllamaClient("http://127.0.0.1:11434")
 
 
 def _run(client, transport):
@@ -138,40 +171,30 @@ def _content(events):
 
 class StartFixClientTests(unittest.TestCase):
 
-    def test_start_timeout_once_then_success(self):
-        lines = []
-        client = _client(hook=lines.append)
+    def test_bridge_500_raised_once_plain_message_raw_preserved(self):
+        client = _client()
         transport = _ScriptedTransport([
             ("error", 500, START_BODY),
             ("stream", ["Hello", " world"]),
         ])
-        events = _run(client, transport)
-        self.assertEqual(_content(events), "Hello world")
-        self.assertEqual(transport.calls, 2)
-        self.assertEqual(lines, [START_RETRY_LOG_LINE])
-
-    def test_start_timeout_twice_plain_message_raw_preserved(self):
-        client = _client()
-        transport = _ScriptedTransport([
-            ("error", 500, START_BODY),
-            ("error", 500, START_BODY),
-        ])
         with self.assertRaises(OllamaError) as ctx:
             _run(client, transport)
+        # The friendly mapping still gives the plain line, the
+        # raw body is preserved — and there was NO second
+        # attempt behind the owner's back: exactly one call.
         self.assertEqual(str(ctx.exception), START_TIMEOUT_MESSAGE)
         self.assertEqual(ctx.exception.raw, f"HTTP 500: {START_BODY}")
-        # Exactly two attempts — never a third.
-        self.assertEqual(transport.calls, 2)
+        self.assertEqual(transport.chat_calls, 1)
 
-    def test_other_500_no_retry_existing_words(self):
+    def test_other_500_surfaces_the_bridge_words_once(self):
         client = _client()
         transport = _ScriptedTransport([("error", 500, OTHER_500_BODY)])
         with self.assertRaises(OllamaError) as ctx:
             _run(client, transport)
-        self.assertEqual(str(ctx.exception),
-                         f"Ollama returned HTTP 500: {OTHER_500_BODY}")
-        self.assertIsNone(ctx.exception.raw)
-        self.assertEqual(transport.calls, 1)
+        self.assertEqual(str(ctx.exception), "the disk is on fire")
+        self.assertEqual(ctx.exception.raw,
+                         f"HTTP 500: {OTHER_500_BODY}")
+        self.assertEqual(transport.chat_calls, 1)
 
     def test_template_500_keeps_note26_words_no_retry(self):
         client = _client()
@@ -181,7 +204,7 @@ class StartFixClientTests(unittest.TestCase):
             _run(client, transport)
         self.assertIn("chat template rejected", str(ctx.exception))
         self.assertEqual(ctx.exception.raw, f"HTTP 500: {TEMPLATE_500_BODY}")
-        self.assertEqual(transport.calls, 1)
+        self.assertEqual(transport.chat_calls, 1)
 
     def test_chunk_then_start_error_no_retry(self):
         client = _client()
@@ -193,44 +216,54 @@ class StartFixClientTests(unittest.TestCase):
             with self.assertRaises(OllamaError) as ctx:
                 for event in client.chat_stream(MODEL, MSGS, {}, []):
                     seen.append(event)
-        # The partial chunk reached the consumer before the failure,
-        # and seen output is never replayed behind a retry.
+        # The partial chunk reached the consumer before the
+        # failure, and seen output is never replayed.
         self.assertEqual(_content(seen), "partial")
         self.assertEqual(str(ctx.exception), START_TIMEOUT_MESSAGE)
-        self.assertEqual(transport.calls, 1)
+        self.assertEqual(transport.chat_calls, 1)
 
-    def test_matcher_and_defaults(self):
+    def test_matcher_helpers_and_no_retry_surface(self):
         self.assertTrue(llama_start_timeout(START_BODY))
         self.assertFalse(llama_start_timeout(OTHER_500_BODY))
         self.assertFalse(llama_start_timeout(""))
         self.assertEqual(friendly_http_error(500, START_BODY),
                          START_TIMEOUT_MESSAGE)
         self.assertIsNone(friendly_http_error(404, START_BODY))
+        # The retry machinery is gone from the client: no delay,
+        # no hook — the worker's hasattr wiring finds nothing.
         fresh = OllamaClient("http://127.0.0.1:11434")
-        self.assertEqual(fresh.start_retry_delay, 3.0)
-        self.assertIsNone(fresh.on_start_retry)
+        self.assertFalse(hasattr(fresh, "on_start_retry"))
+        self.assertFalse(hasattr(fresh, "start_retry_delay"))
+        # The log line constant survives for the facade scrub
+        # path and the session log's vocabulary.
+        self.assertTrue(START_RETRY_LOG_LINE)
 
 
 class StartFixFacadeTests(unittest.TestCase):
 
-    def test_facade_forwards_hook_to_local_client(self):
+    def test_facade_hook_property_still_forwards(self):
+        # providers.py is untouched by the embed: its property
+        # still forwards to the local client. Nothing calls the
+        # hook any more (the local client never retries), so a
+        # forwarded hook is inert — pinned so the property's
+        # survival is a decision, not an accident.
         facade = ProviderClient(config={})
         hook = lambda line: None
         facade.on_start_retry = hook
         self.assertIs(facade.local.on_start_retry, hook)
         self.assertIs(facade.on_start_retry, hook)
 
-    def test_facade_local_generation_retries(self):
+    def test_facade_local_generation_no_retry(self):
         facade = ProviderClient(config={})
-        facade.local.start_retry_delay = 0
         transport = _ScriptedTransport([
             ("error", 500, START_BODY),
             ("stream", ["through the facade"]),
         ])
         with mock.patch.object(urllib.request, "urlopen", transport):
-            events = list(facade.chat_stream(MODEL, MSGS, {}, []))
-        self.assertEqual(_content(events), "through the facade")
-        self.assertEqual(transport.calls, 2)
+            with self.assertRaises(OllamaError) as ctx:
+                list(facade.chat_stream(MODEL, MSGS, {}, []))
+        self.assertEqual(str(ctx.exception), START_TIMEOUT_MESSAGE)
+        self.assertEqual(transport.chat_calls, 1)
 
     def test_scrub_maps_start_timeout_and_429_still_maps(self):
         facade = ProviderClient(config={})
@@ -258,48 +291,31 @@ class StartFixWorkerTests(unittest.TestCase):
         return AgentWorker(client, MODEL, [dict(m) for m in MSGS], {},
                            tempfile.mkdtemp(), eventlog=log)
 
-    def test_worker_wires_hook_and_logs_retry_end_to_end(self):
+    def test_worker_files_raw_and_plain_message_no_retry_line(self):
         log = _FakeEventLog()
         client = _client()
         worker = self._worker(client, log)
-        # Construction wired this worker's log as the client's hook.
-        self.assertEqual(client.on_start_retry, worker._note_start_retry)
-        transport = _ScriptedTransport([
-            ("error", 500, START_BODY),
-            ("stream", ["Hello"]),
-        ])
-        with mock.patch.object(urllib.request, "urlopen", transport):
-            text, _calls = worker._generate([])
-        self.assertEqual(text, "Hello")
-        self.assertEqual(transport.calls, 2)
-        retries = [f for kind, f in log.records
-                   if kind == "model_start_retry"]
-        self.assertEqual(len(retries), 1)
-        self.assertEqual(retries[0]["detail"], START_RETRY_LOG_LINE)
-        self.assertEqual(retries[0]["model"], MODEL)
-
-    def test_worker_failure_files_raw_and_plain_message(self):
-        log = _FakeEventLog()
-        client = _client()
-        worker = self._worker(client, log)
+        # Construction wired nothing: the client has no hook
+        # attribute for the worker's hasattr check to find.
+        self.assertFalse(hasattr(client, "on_start_retry"))
         failures = []
         worker.failed.connect(failures.append)
-        # A full turn runs several generations (homework, drafting);
-        # every one of them meets the same start failure here. The
-        # exact two-attempts contract is pinned at client level in
-        # StartFixClientTests; this test pins the turn-level surface.
         transport = _ScriptedTransport([("error", 500, START_BODY)] * 8)
         with mock.patch.object(urllib.request, "urlopen", transport):
             worker.run()
-        # The owner-facing failure is the plain line; the raw Ollama
-        # body is filed in the session log (the RATELIMITFIX pattern).
+        # The owner-facing failure is the plain line; the raw
+        # body is filed in the session log (the RATELIMITFIX
+        # pattern) — and no start-retry line exists any more.
         self.assertEqual(failures, [START_TIMEOUT_MESSAGE])
         raw_records = [f for kind, f in log.records
                        if kind == "ollama_raw_error"]
         self.assertGreaterEqual(len(raw_records), 1)
         self.assertIn("timed out waiting for llama-server",
                       raw_records[0]["detail"])
-        self.assertGreaterEqual(transport.calls, 2)
+        retries = [f for kind, f in log.records
+                   if kind == "model_start_retry"]
+        self.assertEqual(retries, [])
+        self.assertGreaterEqual(transport.chat_calls, 1)
 
 
 if __name__ == "__main__":

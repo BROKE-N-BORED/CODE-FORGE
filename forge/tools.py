@@ -50,6 +50,8 @@ from pathlib import Path
 
 from . import production as production_mod
 from . import codegraph as codegraph_mod
+from . import guicontrol as guicontrol_mod
+from . import toolgroups as toolgroups_mod
 
 # Runaway guard for run_command — NOT an execution limit. Owner's rule:
 # commands run to completion; the human's Stop button is the control.
@@ -111,6 +113,23 @@ TOOL_SCHEMAS = [
     # see); the render says so honestly. Write class, approval
     # gated, offered in Code mode only (see permissions).
     {"type": "function", "function": {"name": "export_replay", "description": "Export this conversation as a self-contained HTML replay at .forge/replays/conversation-<id>-replay.html (transcript only). Needs approval.", "parameters": {"type": "object", "properties": {}}}},
+    # GUI control Item 1 (2026-12-21): the read-only health
+    # check and app census for the desktop's accessibility tree.
+    # Observe class (permissions.BUILTIN_CLASSES): no approval,
+    # ever — it clicks nothing, types nothing, moves nothing.
+    {"type": "function", "function": {"name": "gui_status", "description": "GUI health check: can the accessibility tree be read, and which apps are on it?", "parameters": {"type": "object", "properties": {}}}},
+    # Surface fix (2026-12-22; per-task rework the same day):
+    # the tool-group loader. Situational tool families
+    # (forge/toolgroups.py) are not offered until turned on for
+    # the current task; this one core tool is the model's only
+    # door. Read class (permissions.BUILTIN_CLASSES): turning a
+    # group on only widens the offer, and every grouped tool
+    # still faces its own gate when called, so the loader itself
+    # never prompts. The on-set is a per-turn file in the app
+    # data folder, re-read on every prompt build, so it survives
+    # a history fold inside the turn — and nothing else: the
+    # group turns off when the task ends.
+    {"type": "function", "function": {"name": "load_tool_group", "description": "Turn a tool group on or off for this task. Tools in a group that is off are not offered: browse, cloud, repos, debug, extend, design, mcp, gui. action=list shows each group's tools and state; action=load or unload with a group name changes it. A group turned on stays on until this task ends, then turns off by itself.", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "load", "unload"]}, "group": {"type": "string", "description": "Group name (for load and unload)"}}, "required": ["action"]}}},
 ]
 
 BUILTIN_NAMES = {s["function"]["name"] for s in TOOL_SCHEMAS}
@@ -669,6 +688,21 @@ def validate_tool_args(name: str, args: dict) -> str | None:
         return "list_directory: no path given (use . for the workspace root)."
     if name == "run_command" and not str(args.get("command", "")).strip():
         return "run_command: command is empty."
+    if name == "load_tool_group":
+        # Surface fix (2026-12-22): a malformed group call is
+        # refused here, before approval is ever asked (the F1
+        # discipline): the action must be one of the three, and
+        # load/unload must name a real group.
+        action = str(args.get("action", "")).strip().lower()
+        if action not in ("list", "load", "unload"):
+            return ("load_tool_group: action must be list, load, "
+                    "or unload.")
+        if action in ("load", "unload"):
+            group = str(args.get("group", "")).strip().lower()
+            if group not in toolgroups_mod.GROUPS:
+                return ("load_tool_group: unknown group "
+                        f"'{group or '(none given)'}'. Groups: "
+                        + ", ".join(toolgroups_mod.GROUPS) + ".")
     if name == "code_graph":
         # Tier 2 #2 (code graph, light edition): the action must be
         # one of the three the graph answers, the target must be
@@ -856,6 +890,37 @@ def describe_tool(name: str, args: dict, workspace: str) -> str:
                 f"one HTML file at .forge/replays/ inside "
                 f"{workspace}? (transcript-only; the turn timeline "
                 f"is added by the menu export)")
+    if name == "gui_status":
+        # GUI control Item 1: read class, so this text is never
+        # actually shown in an approval dialog; it exists so the
+        # describe surface covers every built-in honestly.
+        return ("Read the desktop's accessibility tree and report "
+                "which applications GUI control can see? "
+                "(read-only: nothing is clicked, typed, or moved)")
+    if name == "load_tool_group":
+        # Surface fix rework (2026-12-22): read class, so this
+        # text is never actually shown in an approval dialog; it
+        # exists so the describe surface covers every built-in
+        # honestly (the gui_status shape). It names the per-task
+        # lifetime: on for this task, off when the task ends.
+        action = str(args.get("action", "")).strip().lower()
+        group = str(args.get("group", "")).strip().lower()
+        if action == "list":
+            return ("List the tool groups and which are on for "
+                    "this task? (no change is made)")
+        entry = toolgroups_mod.GROUPS.get(group)
+        if entry is None:
+            return f"Unknown tool group request: {group or '(none given)'}"
+        tools = ", ".join(entry["tools"])
+        if action == "load":
+            return (f"Turn the '{group}' tool group on for this "
+                    f"task so its tools can be used ({tools})? "
+                    f"It turns off by itself when the task ends.")
+        if action == "unload":
+            return (f"Turn the '{group}' tool group off ({tools})? "
+                    f"Its tools stop being offered for the rest "
+                    f"of this task.")
+        return f"Unknown tool group action: {action or '(none given)'}"
     return f"Unknown tool request: {name}"
 
 
@@ -871,6 +936,15 @@ def describe_tool_short(name: str, args: dict) -> str:
         # Remainder R4: no path argument — the receipt names the
         # fixed destination.
         return ".forge/replays/"
+    if name == "gui_status":
+        # GUI control Item 1: no argument — the receipt names
+        # what was read.
+        return "accessibility tree census"
+    if name == "load_tool_group":
+        # Surface fix: the receipt names the action and the group.
+        action = str(args.get("action", "")).strip().lower()
+        group = str(args.get("group", "")).strip().lower()
+        return f"tool group {action} {group}".strip()[:90]
     return str(args.get("path", args.get("name", "")))[:90]
 
 
@@ -943,6 +1017,67 @@ def _atomic_write_text(target: Path, content: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _run_load_tool_group(args: dict, app_dir=None, token=None) -> str:
+    """Surface fix (2026-12-22; per-task rework the same day):
+    the group loader's work. Reads and writes only the CURRENT
+    TURN's group state file in the app data folder
+    (forge/toolgroups.py); the workspace is never touched. The
+    worker hands over its app dir and its turn token (the
+    _dispatch interception in forge/worker.py — a group is on
+    for a turn, so the execute path needs the turn's owner, the
+    export_replay shape); the worker re-reads the turn's file on
+    every prompt build, so a load lands in the offer from the
+    next generation of the same turn and survives a history fold
+    inside the turn. The turn's end clears the file: nothing
+    stays on for the next task. A direct call without a turn
+    (token None) can list, but cannot turn a group on or off —
+    there is no task for the group to be on for. Validation
+    normally runs first (validate_tool_args); the checks here
+    keep a direct call honest too."""
+    action = str(args.get("action", "")).strip().lower()
+    group = str(args.get("group", "")).strip().lower()
+    if app_dir is None:
+        app_dir = toolgroups_mod.default_app_dir()
+    if action == "list":
+        return toolgroups_mod.groups_report(app_dir, token)
+    if action not in ("load", "unload"):
+        raise ToolError("load_tool_group: action must be list, "
+                        "load, or unload.")
+    if group not in toolgroups_mod.GROUPS:
+        raise ToolError("load_tool_group: unknown group "
+                        f"'{group or '(none given)'}'. Groups: "
+                        + ", ".join(toolgroups_mod.GROUPS) + ".")
+    if token is None:
+        raise ToolError(
+            "load_tool_group: no task is running, so there is "
+            "nothing to turn the group on for. Groups are turned "
+            "on inside a task and turn off when the task ends.")
+    entry = toolgroups_mod.GROUPS[group]
+    tools = ", ".join(entry["tools"])
+    was_loaded = group in toolgroups_mod.loaded_groups(app_dir, token)
+    try:
+        toolgroups_mod.set_group_loaded(app_dir, token, group,
+                                        action == "load")
+    except OSError as exc:
+        raise ToolError(
+            "load_tool_group: the group state file could not be "
+            f"written ({exc}); the group was not "
+            f"{'turned on' if action == 'load' else 'turned off'}.")
+    if action == "load":
+        if was_loaded:
+            return (f"Tool group '{group}' is already on for "
+                    f"this task. Its tools: {tools}.")
+        return (f"Tool group '{group}' is on for this task. Its "
+                f"tools ({tools}) are offered from the next "
+                "generation until this task ends, then the group "
+                "turns off by itself.")
+    if not was_loaded:
+        return (f"Tool group '{group}' was not on. "
+                f"Its tools: {tools}.")
+    return (f"Tool group '{group}' is off. Its tools ({tools}) "
+            "are no longer offered for the rest of this task.")
 
 
 def execute_tool(name: str, args: dict, workspace: str, cancel_event=None,
@@ -1415,4 +1550,22 @@ def execute_tool(name: str, args: dict, workspace: str, cancel_event=None,
         finally:
             spool_out.close()
             spool_err.close()
+    if name == "gui_status":
+        # GUI control Item 1 (2026-12-21): the health check and
+        # app census. Read-only by construction (the module has
+        # no acting code at all in this item), so containment and
+        # production markings do not apply: it reads the desktop's
+        # accessibility tree, never the workspace. The census
+        # itself never raises — a missing bus is a reported
+        # state in its text, not an error.
+        return guicontrol_mod.gui_status()
+    if name == "load_tool_group":
+        # Surface fix (2026-12-22): the group loader, reached
+        # directly here only with no turn in view (the worker's
+        # _dispatch intercepts the tool and hands over its turn
+        # token — see _run_load_tool_group). Containment and
+        # production markings do not apply: it reads and writes
+        # the turn's group state file in the app data folder,
+        # never the workspace.
+        return _run_load_tool_group(args)
     raise ToolError(f"Unsupported tool: {name}")

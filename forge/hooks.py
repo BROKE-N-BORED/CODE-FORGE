@@ -20,7 +20,18 @@ Config: a JSON list, global (settings) + per-project (.forge/hooks.json):
     "match": "write_file", "timeout": 60}]
 {path} and {tool} in a command are replaced with the tool's target.
 Hooks run in the workspace, in their own process group, and a timeout
-kills the whole group — the containment rules apply to hooks too.
+kills the whole group. Containment (combined-list C6, 2026-11-13): when
+the caller passes a containment_root, the hook command — AFTER {path} /
+{tool} substitution — goes through the same contained_command_refusal
+check the agent's own run_command goes through. A refused hook never
+spawns: run_hook returns exit 126 with the refusal text as its output,
+and the event's normal non-zero semantics apply (a refused pre_tool
+hook blocks the call; a refused post_edit/verify hook feeds the refusal
+back to the model). Hooks always run locally — even when the turn's
+contained run is Docker-caged, the cage covers tool commands, not
+hooks — so the command-text check is the enforcement for hooks, and
+like the agent check it is a guardrail at the tool layer, not an OS
+sandbox. With no containment_root the hook runs exactly as before.
 """
 from __future__ import annotations
 import json
@@ -32,6 +43,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from . import tools as tools_mod
+
 EVENTS = ("pre_tool", "post_edit", "stop", "session_start")
 DEFAULT_TIMEOUT = 60
 MAX_TIMEOUT = 3600  # Sweep R146: a hook's longest legitimate leash
@@ -41,6 +54,13 @@ MAX_TIMEOUT = 3600  # Sweep R146: a hook's longest legitimate leash
 # 4,000-char trim ever applied. Past the cap the hook's process group
 # is killed and the run reports the cap as its own outcome (125).
 HOOK_OUTPUT_CAP = 4 * 1024 * 1024  # 4 MB of combined output
+# Combined-list C6 (2026-11-13): the exit code for a hook the
+# containment check refuses before it ever spawns — 126 is the shell
+# convention for "command cannot execute". The refusal text is the
+# output, so the event's normal non-zero semantics surface it (a
+# refused pre_tool hook blocks the call; a refused post_edit/verify
+# hook feeds the refusal back to the model).
+CONTAINED_REFUSAL_EXIT = 126
 
 
 def load_hooks(*sources: str | Path | None) -> tuple[list[dict], list[str]]:
@@ -95,8 +115,16 @@ def matching(hooks: list[dict], event: str, tool: str | None = None) -> list[dic
 
 
 def run_hook(hook: dict, workspace: str, tool: str = "", path: str = "",
-             extra_env: dict | None = None) -> tuple[int, str]:
-    """Run one hook; return (exit_code, combined output trimmed)."""
+             extra_env: dict | None = None,
+             containment_root: str | Path | None = None) -> tuple[int, str]:
+    """Run one hook; return (exit_code, combined output trimmed).
+
+    containment_root (combined-list C6): when the caller's turn runs
+    Contained, the project root. The substituted command goes through
+    the same contained_command_refusal check as the agent's own
+    run_command; a refused hook never spawns and returns
+    (CONTAINED_REFUSAL_EXIT, refusal text). None keeps the hook
+    running exactly as before."""
     # {path} and {tool} are substituted QUOTED: hook commands run
     # through a shell, and a path with spaces or $()/backticks in it
     # is data, not code. {tool} gets the same treatment (Sweep R137):
@@ -104,6 +132,16 @@ def run_hook(hook: dict, workspace: str, tool: str = "", path: str = "",
     # name, so an unquoted substitution was a shell-injection sink for
     # a crafted name like `x;id;#`.
     command = str(hook.get("command", "")).replace("{path}", shlex.quote(path)).replace("{tool}", shlex.quote(tool))
+    if containment_root is not None:
+        # C6: the check runs on the SUBSTITUTED command — {path} is
+        # the tool's target path, and a quoted path outside the root
+        # (e.g. `cat {path}` with path=/etc/passwd) is exactly what
+        # the filter must see. Checked before any spawn, so a refused
+        # hook leaves no process and no side effects behind.
+        refusal = tools_mod.contained_command_refusal(
+            str(containment_root), command)
+        if refusal is not None:
+            return CONTAINED_REFUSAL_EXIT, refusal
     try:
         timeout = int(hook.get("timeout", DEFAULT_TIMEOUT))
     except (TypeError, ValueError):
@@ -162,10 +200,16 @@ def run_hook(hook: dict, workspace: str, tool: str = "", path: str = "",
 
 
 def run_event(hooks: list[dict], event: str, workspace: str,
-              tool: str = "", path: str = "") -> list[tuple[dict, int, str]]:
-    """Run all hooks for an event; return [(hook, exit_code, output)]."""
+              tool: str = "", path: str = "",
+              containment_root: str | Path | None = None) -> list[tuple[dict, int, str]]:
+    """Run all hooks for an event; return [(hook, exit_code, output)].
+
+    containment_root threads through to run_hook (combined-list C6):
+    under a Contained run, a refused hook never spawns and reports
+    (CONTAINED_REFUSAL_EXIT, refusal text) in place."""
     results = []
     for hook in matching(hooks, event, tool):
-        code, out = run_hook(hook, workspace, tool=tool, path=path)
+        code, out = run_hook(hook, workspace, tool=tool, path=path,
+                             containment_root=containment_root)
         results.append((hook, code, out))
     return results

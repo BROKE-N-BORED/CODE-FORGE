@@ -154,6 +154,7 @@ import re
 import secrets
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -173,6 +174,15 @@ ATTACH_UPLOAD_MAX = 25 * 1024 * 1024
 # read, so a hung or hostile client cannot make a handler thread
 # buffer an unbounded body.
 POST_BODY_MAX = 1_048_576
+
+# C9 (combined-list, S4 T4): auth-failure visibility. Five
+# rejected (403) attempts from one IP inside a minute earns one
+# log line and a count in the deck panel — detection only, no
+# lockout. The threshold is per-IP in a sliding window, so a
+# stale bookmark polling from the owner's own phone reads as
+# exactly that (its IP is in the line), not as an attack.
+AUTH_FAILURE_THRESHOLD = 5
+AUTH_FAILURE_WINDOW_S = 60.0
 
 _PAGE_TEMPLATE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -904,6 +914,10 @@ class DeckServer(QObject):
     # holder) — the GUI thread ingests the file into the bench's
     # pending attachments and fills holder["result"].
     attachment_upload_requested = Signal(str, object, object)
+    # C9: (ip, count-in-window) — fired once when one IP's
+    # rejected (403) attempts reach AUTH_FAILURE_THRESHOLD inside
+    # the window. The shell logs it and shows the count.
+    auth_failures_noted = Signal(str, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -923,6 +937,43 @@ class DeckServer(QObject):
                        "gauges": {"ram_pct": 0, "ram_text": "", "cpu_pct": 0, "cpu_text": ""}}
         self._server: ThreadingHTTPServer | None = None
         self.port = 8765
+        # C9: rejected-auth attempts, in memory only — per-IP
+        # timestamps in the sliding window, plus the session
+        # total. Reset by start() (a new session, a new token).
+        self._auth_failures: dict[str, list[float]] = {}
+        self._auth_failure_total = 0
+
+    @property
+    def auth_failure_total(self) -> int:
+        """Rejected auth attempts this deck session (all IPs)."""
+        with self._lock:
+            return self._auth_failure_total
+
+    def _note_auth_failure(self, ip: str):
+        """Count one rejected (403) auth attempt from `ip` (C9).
+        Stale IPs are pruned on every failure so the map stays
+        bounded; when one IP's count inside the window reaches
+        the threshold, auth_failures_noted fires once with
+        (ip, count). The emit happens outside the lock — the
+        slot lives on the GUI thread and must never block a
+        handler thread on it."""
+        now = time.time()
+        emit = None
+        with self._lock:
+            stale = [k for k, stamps in self._auth_failures.items()
+                     if all(now - t >= AUTH_FAILURE_WINDOW_S
+                            for t in stamps)]
+            for key in stale:
+                del self._auth_failures[key]
+            stamps = self._auth_failures.setdefault(ip, [])
+            stamps[:] = [t for t in stamps
+                         if now - t < AUTH_FAILURE_WINDOW_S]
+            stamps.append(now)
+            self._auth_failure_total += 1
+            if len(stamps) == AUTH_FAILURE_THRESHOLD:
+                emit = (ip, len(stamps))
+        if emit is not None:
+            self.auth_failures_noted.emit(*emit)
 
     # ---- state pushed from the GUI thread ----
     def set_state(self, **fields):
@@ -1133,6 +1184,11 @@ class DeckServer(QObject):
         # start() returns, so what the panel and QR show is always
         # this session's token.
         self.token = secrets.token_urlsafe(16)
+        # C9: a new session resets the failure count — the old
+        # session's rejections belonged to the old token.
+        with self._lock:
+            self._auth_failures = {}
+            self._auth_failure_total = 0
         deck = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -1152,6 +1208,10 @@ class DeckServer(QObject):
             def do_GET(self):
                 from urllib.parse import urlparse
                 if not self._ok_token():
+                    # C9: a rejected attempt is counted, not
+                    # silently dropped — five in a minute from one
+                    # IP earns a log line and a panel count.
+                    deck._note_auth_failure(self.client_address[0])
                     self.send_response(403); self.end_headers(); return
                 path = urlparse(self.path).path
                 if path == "/dl":
@@ -1195,6 +1255,8 @@ class DeckServer(QObject):
             def do_POST(self):
                 from urllib.parse import urlparse
                 if not self._ok_token():
+                    # C9: counted, like the GET path above.
+                    deck._note_auth_failure(self.client_address[0])
                     self.send_response(403); self.end_headers(); return
                 try:
                     length = int(self.headers.get("Content-Length", 0))
