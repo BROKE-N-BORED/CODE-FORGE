@@ -1348,14 +1348,19 @@ class ContextBudgetTests(unittest.TestCase):
         # Recalibrated 2026-11-19 (8K LOAD build): the description
         # slim removed ~375 estimated tokens of schema payload from
         # every generation — the window moved from 1850 to 1450 to
-        # keep the same three relationships.)
+        # keep the same three relationships. Recalibrated
+        # 2026-12-22 (surface fix): the load_tool_group schema
+        # added ~176 estimated tokens on every generation — the
+        # window moved from 1450 to 1650 to keep the same three
+        # relationships. Measured at 1650: 1362 (write), 1420
+        # (quiet answer), 1642 (grading).)
         from forge.worker import AgentWorker
         with tempfile.TemporaryDirectory() as td:
             log = _FakeEventLog()
             client = _GradingClient()
             worker = AgentWorker(
                 client, "maternion/minicpm5-heretic:2b",
-                [{"role": "user", "content": "go"}], {"num_ctx": 1450},
+                [{"role": "user", "content": "go"}], {"num_ctx": 1650},
                 td, eventlog=log)
             worker.approval_needed.connect(
                 lambda *a: worker.resolve_approval(True))
@@ -1365,10 +1370,10 @@ class ContextBudgetTests(unittest.TestCase):
             worker.run()
             self.assertEqual(client.calls, 3)
             # The first two generations were under the fraction…
-            self.assertLess(client.estimates[0], 0.90 * 1450)
-            self.assertLess(client.estimates[1], 0.90 * 1450)
+            self.assertLess(client.estimates[0], 0.90 * 1650)
+            self.assertLess(client.estimates[1], 0.90 * 1650)
             # …the grading generation was over it…
-            self.assertGreaterEqual(client.estimates[2], 0.90 * 1450)
+            self.assertGreaterEqual(client.estimates[2], 0.90 * 1650)
             # …and still kept its tools, with no budget trip logged.
             self.assertTrue(client.schemas_seen[2])
             self.assertNotIn("context_budget_stop", log.kinds())
@@ -1496,16 +1501,22 @@ class P0aSurfaceTrimTests(unittest.TestCase):
         worker = self._worker(extra=extra, messages=messages)
         configured = worker._configured_schemas()
         # The Finding #1 shape, after the 8K LOAD build
-        # (2026-11-19) slimmed the tool descriptions: still 44
-        # tools (the count is the invariant), but the surface is
-        # ~5,200 tokens, not the ~6,900 that overflowed the
-        # window in the 2026-11-17 finding. With THIS test's
-        # 3,164-token system message the trim still engages and
-        # still fits the offer (below); on a fresh real prompt it
-        # no longer engages at all (ToolSurfaceLoadTests).
-        self.assertEqual(len(configured), 44)
+        # (2026-11-19) slimmed the tool descriptions: the count
+        # is the invariant — 46 since the surface fix
+        # (2026-12-22) added the load_tool_group core tool (45
+        # before it, since GUI control Item 1 added gui_status,
+        # 2026-12-21). This bare worker has grouping OFF (no app
+        # dir handed over), so the configured surface is the
+        # full one: ~5,400 tokens with the loader, not the
+        # ~6,900 that overflowed the window in the 2026-11-17
+        # finding. With THIS test's 3,164-token system message
+        # the trim still engages and still fits the offer
+        # (below); on a fresh real prompt the DEFAULT offer is
+        # the grouped one and fits with thousands to spare
+        # (ToolSurfaceLoadTests).
+        self.assertEqual(len(configured), 46)
         self.assertGreaterEqual(ctx.estimate_schemas(configured), 4000)
-        self.assertLessEqual(ctx.estimate_schemas(configured), 5300)
+        self.assertLessEqual(ctx.estimate_schemas(configured), 5500)
         offered = worker._schemas()
         self.assertLess(len(offered), len(configured))
         # The core floor is intact, and the trimmed offer fits the
@@ -1717,10 +1728,13 @@ class P0aSurfaceTrimTests(unittest.TestCase):
         worker._record_surface()
         baseline = [f for k, f in log.events if k == "tool_surface"]
         self.assertEqual(len(baseline), 1)
-        # The record counts the CONFIGURED surface (11 core + the
-        # extra), not the trimmed offer — a budget trim is not an
-        # owner configuration change.
-        self.assertEqual(baseline[0]["tools"], 12)
+        # The record counts the CONFIGURED surface (13 core + the
+        # extra; 13 core since the surface fix added
+        # load_tool_group, 2026-12-22; 12 before it, since GUI
+        # control Item 1 added gui_status, 2026-12-21), not the
+        # trimmed offer — a budget trim is not an owner
+        # configuration change.
+        self.assertEqual(baseline[0]["tools"], 14)
         # A second turn with the same configuration but a small
         # prompt (no trim) logs NO change: only the trim differed.
         small = [{"role": "user", "content": "go"}]
@@ -9714,7 +9728,7 @@ class AuditSweepSourceTests(unittest.TestCase):
 
     def test_app_start_and_title_share_the_version_constant(self):
         source = self._main_source()
-        self.assertIn('APP_VERSION = "2.7"', source)
+        self.assertIn('APP_VERSION = "2.8"', source)
         self.assertIn("version=APP_VERSION", source)
         self.assertIn("CODE FORGE v{APP_VERSION}", source)
 
@@ -15869,7 +15883,30 @@ class ToolSurfaceLoadTests(unittest.TestCase):
     system prompt adds ~1,800, so ~63% is the floor for ANY
     description text at all. Closing the rest is the on-demand
     loading design (Phase 3 of the brief), documented in the
-    build report and deliberately not landed there."""
+    build report and deliberately not landed there.
+
+    Surface fix (2026-12-22, Joshua's order): Phase 3 LANDED.
+    The full surface kept growing (45 tools, 5,231 tokens, 13
+    tokens of headroom after GUI control Item 1), so situational
+    families became tool groups (forge/toolgroups.py): a group
+    is offered only while loaded, the loaded set is a file in
+    the app data folder re-read on every prompt build (fold-safe
+    — the state is never the transcript), and load_tool_group is
+    the one new core tool. The pins below now state the grouped
+    world: the DEFAULT offer (no groups loaded) is 17 tools and
+    ~1,800 tokens; the FULL surface (every group loaded) is 46
+    tools and is what the structure pin still pins. setUp points
+    forge.main.APP_DIR at a temp folder so the group state file
+    is this class's own.
+
+    Rework (later 2026-12-22, Joshua's correction): the loaded
+    set is PER-TURN — keyed by the worker's turn token, cleared
+    when the turn ends, never latched across turns — and the
+    loader is read class (no approval gate). The two offers the
+    pins state are unchanged (default 17, full 46); what changed
+    is whose state the full offer reads: a turn with every group
+    on, handed to the window so the gauge reads that turn (see
+    _worker_with_all_groups_on)."""
 
     MODEL = "maternion/minicpm5-heretic:2b"
 
@@ -15895,6 +15932,16 @@ class ToolSurfaceLoadTests(unittest.TestCase):
         self.win._fold_thread = None
         self.win.messages = [{"role": "system",
                               "content": self.win.build_system_prompt()}]
+        # Surface fix: the group state file lives under APP_DIR;
+        # point the module global at a fresh temp folder so each
+        # test starts from the default offer (nothing loaded) and
+        # never touches the real install's state.
+        from pathlib import Path
+        from forge import main as main_mod
+        self._main_mod = main_mod
+        self._saved_app_dir = main_mod.APP_DIR
+        self._app_dir_tmp = Path(tempfile.mkdtemp())
+        main_mod.APP_DIR = self._app_dir_tmp
 
     def tearDown(self):
         if self._saved_ctx is None:
@@ -15902,15 +15949,30 @@ class ToolSurfaceLoadTests(unittest.TestCase):
         else:
             self.win.settings["num_ctx"] = self._saved_ctx
         self.win.messages = []
+        self._main_mod.APP_DIR = self._saved_app_dir
 
     def test_fresh_chat_offers_every_tool_and_fits(self):
+        # RENAMED PIN, surface fix (2026-12-22): this test used to
+        # assert the whole 45-tool surface is the fresh offer.
+        # That is exactly the full-bar problem Joshua ordered
+        # fixed: the offer is now the DEFAULT surface (core plus
+        # ungrouped extras, no groups loaded), and the full
+        # surface is pinned by
+        # test_all_groups_loaded_offers_every_tool below.
         from forge import context as ctx
         from forge import worker as worker_mod
         configured = self.win._context_schemas()
-        self.assertEqual(len(configured), 44)
+        names = [s["function"]["name"] for s in configured]
+        self.assertEqual(len(configured), 17)
+        self.assertIn("load_tool_group", names)
+        # No grouped tool rides the default offer.
+        for grouped in ("gui_status", "browse_open", "cloud_list",
+                        "debug_start", "design_shell", "mcp_call",
+                        "create_skill", "github_repo_info"):
+            self.assertNotIn(grouped, names)
         offered, held = worker_mod.trim_schemas_for_budget(
             configured, self.win.messages, 8192)
-        # Nothing held back: the whole configured surface is the
+        # Nothing held back: the whole default surface is the
         # offer on a fresh chat.
         self.assertEqual(held, [])
         self.assertEqual(offered, configured)
@@ -15920,12 +15982,65 @@ class ToolSurfaceLoadTests(unittest.TestCase):
         self.assertLess(
             ctx.fill_fraction(self.win.messages, 8192, configured),
             ctx.CRIT_FRACTION)
+        # The headroom pin: the default surface stays small. If
+        # a future change re-bloats the always-offered set, this
+        # fails loudly instead of the trim quietly engaging
+        # again on fresh chats.
+        self.assertLessEqual(ctx.estimate_schemas(configured), 2000)
+
+    def _worker_with_all_groups_on(self):
+        # Rework (2026-12-22): there is no shared loaded set to
+        # seed anymore — groups are on per turn. The full
+        # surface is ONE turn with every group on, so this builds
+        # a real worker on the class's temp APP_DIR, turns every
+        # group on through its dispatch (the model's own path),
+        # and returns it; the tests hand it to the window, whose
+        # gauge reads the turn in view.
+        from forge import toolgroups as tg
+        from forge.worker import AgentWorker
+
+        class _IdleClient:
+            def chat_stream(self, model, messages, options,
+                            schemas, keep_alive=None):
+                yield {"message": {"content": "end",
+                                   "tool_calls": []}}
+
+        worker = AgentWorker(
+            _IdleClient(), self.MODEL,
+            [{"role": "user", "content": "go"}], {"num_ctx": 8192},
+            tempfile.mkdtemp(),
+            permissions={"mode": "code", "classes": {}},
+            toolgroups_app_dir=self._main_mod.APP_DIR)
+        for group in tg.GROUPS:
+            worker._dispatch("load_tool_group",
+                             {"action": "load", "group": group})
+        return worker
+
+    def test_all_groups_loaded_offers_every_tool(self):
+        # The grouped world's other invariant: with every group
+        # on in one turn, the configured surface is the full one
+        # again (46 tools: the 45 of the pre-fix surface plus
+        # the loader), in the pinned order. Rework (2026-12-22):
+        # "every group on" is a turn's state, reached through
+        # the worker, not a seeded shared file.
+        self.win.worker = self._worker_with_all_groups_on()
+        configured = self.win._context_schemas()
+        self.assertEqual(len(configured), 46)
+        self.assertEqual(
+            [s["function"]["name"] for s in configured],
+            _SURFACE_ORDER)
 
     def test_tool_structure_matches_pin(self):
         # The slim changed description text ONLY. Names, offer
         # order, parameter names/types, required lists, enums and
         # defaults are pinned here as data (generated from the
         # pre-slim census); any structural drift fails loudly.
+        # Surface fix (2026-12-22): the pin covers the FULL
+        # surface, so every group is turned on first — the
+        # default offer's shape is pinned by the fresh-chat test
+        # above. Rework (same day): per-turn, through a worker —
+        # see test_all_groups_loaded_offers_every_tool.
+        self.win.worker = self._worker_with_all_groups_on()
         configured = self.win._context_schemas()
         names = [s["function"]["name"] for s in configured]
         self.assertEqual(names, _SURFACE_ORDER)
@@ -15947,9 +16062,9 @@ class ToolSurfaceLoadTests(unittest.TestCase):
                 _SURFACE_PIN[fn["name"]], fn["name"])
 
 
-_SURFACE_ORDER = ['list_directory', 'read_file', 'code_graph', 'write_file', 'append_file', 'edit_file', 'copy_file', 'move_file', 'delete_file', 'run_command', 'export_replay', 'browse_open', 'browse_read', 'browse_click', 'browse_type', 'browse_screenshot', 'browse_hand_back', 'verify_in_browser', 'cloud_list', 'cloud_read', 'cloud_download', 'cloud_upload', 'cloud_delete', 'github_repo_info', 'github_search_repos', 'hf_search_models', 'hf_model_info', 'mcp_list_tools', 'mcp_call', 'check_resources', 'run_tester', 'load_skill', 'create_skill', 'create_plugin', 'update_skill', 'update_plugin', 'debug_start', 'debug_step', 'debug_continue', 'debug_inspect', 'debug_stop', 'read_knowledge', 'design_shell', 'read_source']
+_SURFACE_ORDER = ['list_directory', 'read_file', 'code_graph', 'write_file', 'append_file', 'edit_file', 'copy_file', 'move_file', 'delete_file', 'run_command', 'export_replay', 'gui_status', 'load_tool_group', 'browse_open', 'browse_read', 'browse_click', 'browse_type', 'browse_screenshot', 'browse_hand_back', 'verify_in_browser', 'cloud_list', 'cloud_read', 'cloud_download', 'cloud_upload', 'cloud_delete', 'github_repo_info', 'github_search_repos', 'hf_search_models', 'hf_model_info', 'mcp_list_tools', 'mcp_call', 'check_resources', 'run_tester', 'load_skill', 'create_skill', 'create_plugin', 'update_skill', 'update_plugin', 'debug_start', 'debug_step', 'debug_continue', 'debug_inspect', 'debug_stop', 'read_knowledge', 'design_shell', 'read_source']
 
-_SURFACE_PIN = {'list_directory': {'required': ['path'], 'props': {'path': 'string'}, 'enums': {}, 'defaults': {}}, 'read_file': {'required': ['path'], 'props': {'path': 'string', 'offset': 'integer', 'limit': 'integer'}, 'enums': {}, 'defaults': {}}, 'code_graph': {'required': ['action', 'target'], 'props': {'action': 'string', 'target': 'string'}, 'enums': {}, 'defaults': {}}, 'write_file': {'required': ['path', 'content'], 'props': {'path': 'string', 'content': 'string'}, 'enums': {}, 'defaults': {}}, 'append_file': {'required': ['path', 'content'], 'props': {'path': 'string', 'content': 'string'}, 'enums': {}, 'defaults': {}}, 'edit_file': {'required': ['path', 'old_text', 'new_text'], 'props': {'path': 'string', 'old_text': 'string', 'new_text': 'string', 'replace_all': 'boolean'}, 'enums': {}, 'defaults': {}}, 'copy_file': {'required': ['source', 'destination'], 'props': {'source': 'string', 'destination': 'string'}, 'enums': {}, 'defaults': {}}, 'move_file': {'required': ['source', 'destination'], 'props': {'source': 'string', 'destination': 'string'}, 'enums': {}, 'defaults': {}}, 'delete_file': {'required': ['path'], 'props': {'path': 'string'}, 'enums': {}, 'defaults': {}}, 'run_command': {'required': ['command'], 'props': {'command': 'string'}, 'enums': {}, 'defaults': {}}, 'export_replay': {'required': [], 'props': {}, 'enums': {}, 'defaults': {}}, 'browse_open': {'required': ['url'], 'props': {'url': 'string'}, 'enums': {}, 'defaults': {}}, 'browse_read': {'required': [], 'props': {}, 'enums': {}, 'defaults': {}}, 'browse_click': {'required': ['selector'], 'props': {'selector': 'string'}, 'enums': {}, 'defaults': {}}, 'browse_type': {'required': ['selector', 'text'], 'props': {'selector': 'string', 'text': 'string'}, 'enums': {}, 'defaults': {}}, 'browse_screenshot': {'required': [], 'props': {}, 'enums': {}, 'defaults': {}}, 'browse_hand_back': {'required': ['reason'], 'props': {'reason': 'string'}, 'enums': {}, 'defaults': {}}, 'verify_in_browser': {'required': ['target'], 'props': {'target': 'string'}, 'enums': {}, 'defaults': {}}, 'cloud_list': {'required': ['remote'], 'props': {'remote': 'string'}, 'enums': {}, 'defaults': {}}, 'cloud_read': {'required': ['remote'], 'props': {'remote': 'string'}, 'enums': {}, 'defaults': {}}, 'cloud_download': {'required': ['remote', 'local'], 'props': {'local': 'string', 'remote': 'string'}, 'enums': {}, 'defaults': {}}, 'cloud_upload': {'required': ['local', 'remote'], 'props': {'local': 'string', 'remote': 'string'}, 'enums': {}, 'defaults': {}}, 'cloud_delete': {'required': ['remote'], 'props': {'remote': 'string'}, 'enums': {}, 'defaults': {}}, 'github_repo_info': {'required': ['repo'], 'props': {'repo': 'string'}, 'enums': {}, 'defaults': {}}, 'github_search_repos': {'required': ['query'], 'props': {'limit': 'integer', 'query': 'string'}, 'enums': {}, 'defaults': {}}, 'hf_search_models': {'required': ['query'], 'props': {'limit': 'integer', 'query': 'string'}, 'enums': {}, 'defaults': {}}, 'hf_model_info': {'required': ['repo_id'], 'props': {'repo_id': 'string'}, 'enums': {}, 'defaults': {}}, 'mcp_list_tools': {'required': ['server'], 'props': {'server': 'string'}, 'enums': {}, 'defaults': {}}, 'mcp_call': {'required': ['server', 'tool'], 'props': {'arguments_json': 'string', 'server': 'string', 'tool': 'string'}, 'enums': {}, 'defaults': {}}, 'check_resources': {'required': [], 'props': {'model': 'string'}, 'enums': {}, 'defaults': {}}, 'run_tester': {'required': ['task'], 'props': {'model': 'string', 'task': 'string'}, 'enums': {}, 'defaults': {}}, 'load_skill': {'required': ['name'], 'props': {'name': 'string'}, 'enums': {}, 'defaults': {}}, 'create_skill': {'required': ['name', 'description', 'body'], 'props': {'name': 'string', 'description': 'string', 'body': 'string'}, 'enums': {}, 'defaults': {}}, 'create_plugin': {'required': ['name', 'description', 'code'], 'props': {'name': 'string', 'description': 'string', 'code': 'string'}, 'enums': {}, 'defaults': {}}, 'update_skill': {'required': ['name', 'description', 'body'], 'props': {'name': 'string', 'description': 'string', 'body': 'string'}, 'enums': {}, 'defaults': {}}, 'update_plugin': {'required': ['name', 'description', 'code'], 'props': {'name': 'string', 'description': 'string', 'code': 'string'}, 'enums': {}, 'defaults': {}}, 'debug_start': {'required': ['path'], 'props': {'path': 'string', 'breakpoints': 'string'}, 'enums': {}, 'defaults': {}}, 'debug_step': {'required': [], 'props': {'into': 'boolean'}, 'enums': {}, 'defaults': {}}, 'debug_continue': {'required': [], 'props': {}, 'enums': {}, 'defaults': {}}, 'debug_inspect': {'required': [], 'props': {'expression': 'string'}, 'enums': {}, 'defaults': {}}, 'debug_stop': {'required': [], 'props': {}, 'enums': {}, 'defaults': {}}, 'read_knowledge': {'required': ['name'], 'props': {'name': 'string', 'offset': 'integer'}, 'enums': {}, 'defaults': {}}, 'design_shell': {'required': ['action'], 'props': {'action': 'string', 'words': 'string', 'kind': 'string', 'job': 'string', 'query': 'string', 'prompt': 'string', 'batch': 'string', 'file': 'string', 'decision': 'string', 'asset': 'string'}, 'enums': {'action': ['plan', 'show', 'status', 'search', 'approve', 'build', 'images', 'pick', 'pick_status', 'decide', 'reroll', 'file', 'import'], 'decision': ['keep', 'reject']}, 'defaults': {}}, 'read_source': {'required': ['name'], 'props': {'name': 'string', 'offset': 'integer'}, 'enums': {}, 'defaults': {}}}
+_SURFACE_PIN = {'list_directory': {'required': ['path'], 'props': {'path': 'string'}, 'enums': {}, 'defaults': {}}, 'read_file': {'required': ['path'], 'props': {'path': 'string', 'offset': 'integer', 'limit': 'integer'}, 'enums': {}, 'defaults': {}}, 'code_graph': {'required': ['action', 'target'], 'props': {'action': 'string', 'target': 'string'}, 'enums': {}, 'defaults': {}}, 'write_file': {'required': ['path', 'content'], 'props': {'path': 'string', 'content': 'string'}, 'enums': {}, 'defaults': {}}, 'append_file': {'required': ['path', 'content'], 'props': {'path': 'string', 'content': 'string'}, 'enums': {}, 'defaults': {}}, 'edit_file': {'required': ['path', 'old_text', 'new_text'], 'props': {'path': 'string', 'old_text': 'string', 'new_text': 'string', 'replace_all': 'boolean'}, 'enums': {}, 'defaults': {}}, 'copy_file': {'required': ['source', 'destination'], 'props': {'source': 'string', 'destination': 'string'}, 'enums': {}, 'defaults': {}}, 'move_file': {'required': ['source', 'destination'], 'props': {'source': 'string', 'destination': 'string'}, 'enums': {}, 'defaults': {}}, 'delete_file': {'required': ['path'], 'props': {'path': 'string'}, 'enums': {}, 'defaults': {}}, 'run_command': {'required': ['command'], 'props': {'command': 'string'}, 'enums': {}, 'defaults': {}}, 'export_replay': {'required': [], 'props': {}, 'enums': {}, 'defaults': {}}, 'gui_status': {'required': [], 'props': {}, 'enums': {}, 'defaults': {}}, 'load_tool_group': {'required': ['action'], 'props': {'action': 'string', 'group': 'string'}, 'enums': {'action': ['list', 'load', 'unload']}, 'defaults': {}}, 'browse_open': {'required': ['url'], 'props': {'url': 'string'}, 'enums': {}, 'defaults': {}}, 'browse_read': {'required': [], 'props': {}, 'enums': {}, 'defaults': {}}, 'browse_click': {'required': ['selector'], 'props': {'selector': 'string'}, 'enums': {}, 'defaults': {}}, 'browse_type': {'required': ['selector', 'text'], 'props': {'selector': 'string', 'text': 'string'}, 'enums': {}, 'defaults': {}}, 'browse_screenshot': {'required': [], 'props': {}, 'enums': {}, 'defaults': {}}, 'browse_hand_back': {'required': ['reason'], 'props': {'reason': 'string'}, 'enums': {}, 'defaults': {}}, 'verify_in_browser': {'required': ['target'], 'props': {'target': 'string'}, 'enums': {}, 'defaults': {}}, 'cloud_list': {'required': ['remote'], 'props': {'remote': 'string'}, 'enums': {}, 'defaults': {}}, 'cloud_read': {'required': ['remote'], 'props': {'remote': 'string'}, 'enums': {}, 'defaults': {}}, 'cloud_download': {'required': ['remote', 'local'], 'props': {'local': 'string', 'remote': 'string'}, 'enums': {}, 'defaults': {}}, 'cloud_upload': {'required': ['local', 'remote'], 'props': {'local': 'string', 'remote': 'string'}, 'enums': {}, 'defaults': {}}, 'cloud_delete': {'required': ['remote'], 'props': {'remote': 'string'}, 'enums': {}, 'defaults': {}}, 'github_repo_info': {'required': ['repo'], 'props': {'repo': 'string'}, 'enums': {}, 'defaults': {}}, 'github_search_repos': {'required': ['query'], 'props': {'limit': 'integer', 'query': 'string'}, 'enums': {}, 'defaults': {}}, 'hf_search_models': {'required': ['query'], 'props': {'limit': 'integer', 'query': 'string'}, 'enums': {}, 'defaults': {}}, 'hf_model_info': {'required': ['repo_id'], 'props': {'repo_id': 'string'}, 'enums': {}, 'defaults': {}}, 'mcp_list_tools': {'required': ['server'], 'props': {'server': 'string'}, 'enums': {}, 'defaults': {}}, 'mcp_call': {'required': ['server', 'tool'], 'props': {'arguments_json': 'string', 'server': 'string', 'tool': 'string'}, 'enums': {}, 'defaults': {}}, 'check_resources': {'required': [], 'props': {'model': 'string'}, 'enums': {}, 'defaults': {}}, 'run_tester': {'required': ['task'], 'props': {'model': 'string', 'task': 'string'}, 'enums': {}, 'defaults': {}}, 'load_skill': {'required': ['name'], 'props': {'name': 'string'}, 'enums': {}, 'defaults': {}}, 'create_skill': {'required': ['name', 'description', 'body'], 'props': {'name': 'string', 'description': 'string', 'body': 'string'}, 'enums': {}, 'defaults': {}}, 'create_plugin': {'required': ['name', 'description', 'code'], 'props': {'name': 'string', 'description': 'string', 'code': 'string'}, 'enums': {}, 'defaults': {}}, 'update_skill': {'required': ['name', 'description', 'body'], 'props': {'name': 'string', 'description': 'string', 'body': 'string'}, 'enums': {}, 'defaults': {}}, 'update_plugin': {'required': ['name', 'description', 'code'], 'props': {'name': 'string', 'description': 'string', 'code': 'string'}, 'enums': {}, 'defaults': {}}, 'debug_start': {'required': ['path'], 'props': {'path': 'string', 'breakpoints': 'string'}, 'enums': {}, 'defaults': {}}, 'debug_step': {'required': [], 'props': {'into': 'boolean'}, 'enums': {}, 'defaults': {}}, 'debug_continue': {'required': [], 'props': {}, 'enums': {}, 'defaults': {}}, 'debug_inspect': {'required': [], 'props': {'expression': 'string'}, 'enums': {}, 'defaults': {}}, 'debug_stop': {'required': [], 'props': {}, 'enums': {}, 'defaults': {}}, 'read_knowledge': {'required': ['name'], 'props': {'name': 'string', 'offset': 'integer'}, 'enums': {}, 'defaults': {}}, 'design_shell': {'required': ['action'], 'props': {'action': 'string', 'words': 'string', 'kind': 'string', 'job': 'string', 'query': 'string', 'prompt': 'string', 'batch': 'string', 'file': 'string', 'decision': 'string', 'asset': 'string'}, 'enums': {'action': ['plan', 'show', 'status', 'search', 'approve', 'build', 'images', 'pick', 'pick_status', 'decide', 'reroll', 'file', 'import'], 'decision': ['keep', 'reject']}, 'defaults': {}}, 'read_source': {'required': ['name'], 'props': {'name': 'string', 'offset': 'integer'}, 'enums': {}, 'defaults': {}}}
 
 
 class DiffEngineTests(unittest.TestCase):
@@ -20991,19 +21106,15 @@ class ModelRoleLineTests(unittest.TestCase):
                 len(self._labels(row["widget"], "provenance")), 1)
 
 
-class PullResumeNoteTests(unittest.TestCase):
-    """F15 (U24/U17): a stopped pull says it can be resumed. A
-    pull that ends stopped or failed leaves a partial download
-    behind — the pull note says the next step in plain words,
-    next to the field it came from: pull the same tag again to
-    pick up where it left off. The claim is true per Ollama's
-    own source (server/download.go: Prepare() restores the
-    -partial-* part files and the re-pull requests only the
-    missing byte ranges). The note appears ONLY on stopped /
-    failed pulls: never on a clean pull, never on another run,
-    never on a pull that never started (nothing to resume).
-    Tests drive _on_run_finished directly (the TerminalPullTests
-    idiom) — a real ollama never runs here."""
+class DownloadNoteTests(unittest.TestCase):
+    """F15's rule, carried to the embed (2026-11-25): a stopped
+    download says it can be resumed. The terminal pull is gone;
+    Forge's own resumable downloader (forge/model_download)
+    leaves a .part file behind, and the Models window's download
+    note says the next step in plain words, beside the rows it
+    came from: download the same tag again to pick up where it
+    left off. A finished RUN no longer touches the note at all —
+    the run-finished pull hook was deleted with the pull."""
 
     RAM_8GIB = 8 * 1024 ** 3
 
@@ -21038,63 +21149,47 @@ class PullResumeNoteTests(unittest.TestCase):
         self.room.refresh()
         self.room.pull_note.setText("")
 
-    def _finish_a_run(self, command, code, stopped=False):
+    def test_cancelled_download_shows_the_resume_line(self):
+        self.win._on_download_cancelled("qwen3:4b")
+        self.assertEqual(
+            self.room.pull_note.text(),
+            "Download of qwen3:4b stopped. Download it again "
+            "to pick up where it left off.")
+
+    def test_failed_download_shows_its_plain_reason(self):
+        reason = ("Could not reach the download server. This "
+                  "PC looks offline. Check the connection and "
+                  "download again; it picks up where it left "
+                  "off.")
+        self.win._on_download_failed("qwen3:4b", reason)
+        self.assertEqual(self.room.pull_note.text(), reason)
+
+    def test_done_download_announces_and_refreshes(self):
         from unittest import mock
-        self.win.run_win.new_block(command, self.win.workspace)
         fired = []
         with mock.patch.object(
                 self.win, "refresh_models_async",
                 lambda: fired.append(True)):
-            self.win._on_run_finished(code, stopped)
-        return fired
-
-    def test_stopped_pull_shows_the_resume_line(self):
-        self._finish_a_run("ollama pull qwen3:4b", 0,
-                           stopped=True)
-        self.assertEqual(
-            self.room.pull_note.text(),
-            "Pull stopped. Pull qwen3:4b again to pick up "
-            "where it left off.")
-
-    def test_failed_pull_shows_the_resume_line(self):
-        self._finish_a_run("ollama pull qwen3:4b", 1)
-        self.assertEqual(
-            self.room.pull_note.text(),
-            "Pull failed. Pull qwen3:4b again to pick up "
-            "where it left off.")
-
-    def test_clean_pull_shows_no_resume_line(self):
-        fired = self._finish_a_run("ollama pull qwen3:4b", 0)
+            self.win._on_download_done("qwen3:4b", [])
         self.assertEqual(fired, [True])
-        self.assertEqual(self.room.pull_note.text(), "")
+        self.assertEqual(
+            self.room.pull_note.text(),
+            "Downloaded qwen3:4b. It is in the model list now.")
 
-    def test_other_runs_show_no_resume_line(self):
-        self._finish_a_run("python app.py", 1)
-        self.assertEqual(self.room.pull_note.text(), "")
-        self._finish_a_run("python app.py", 0, stopped=True)
-        self.assertEqual(self.room.pull_note.text(), "")
-
-    def test_failed_start_shows_no_resume_line(self):
-        # A pull that never started has no partial download to
-        # resume — the _on_run_failed path stays silent.
+    def test_finished_run_no_longer_touches_the_note(self):
+        # The run-finished pull hook is deleted: a run whose
+        # command happens to read like a pull is just a run.
         self.win.run_win.new_block("ollama pull qwen3:4b",
                                    self.win.workspace)
-        self.win._on_run_failed("ollama: command not found")
+        self.win._on_run_finished(1, False)
         self.assertEqual(self.room.pull_note.text(), "")
 
-    def test_resume_line_names_the_pulled_tag(self):
-        self._finish_a_run(
-            "ollama pull maternion/minicpm5-heretic:2b", 1)
-        self.assertEqual(
-            self.room.pull_note.text(),
-            "Pull failed. Pull maternion/minicpm5-heretic:2b "
-            "again to pick up where it left off.")
-
     def test_resume_line_has_no_em_dash(self):
-        # U33: no em-dash in visible UI text — the pull note is
-        # visible text, so the wording uses periods.
-        self._finish_a_run("ollama pull qwen3:4b", 1)
+        # U33: no em-dash in visible UI text — the download
+        # note is visible text, so the wording uses periods.
+        self.win._on_download_cancelled("qwen3:4b")
         self.assertNotIn("\u2014", self.room.pull_note.text())
+
 
 
 class EmDashGuardTests(unittest.TestCase):
@@ -21162,10 +21257,35 @@ class EmDashGuardTests(unittest.TestCase):
     # above them). The build_system_prompt and send-path module
     # edits sit below all six sites. Numbers are the guard's
     # own AST line numbers.
+    # Modpdf branch 2 recomputed these: all six moved +107 (the
+    # Customize Modules tab project group and its dialog methods,
+    # above every site). The ForgeWindow project hooks and the
+    # build_system_prompt edits sit below all six sites.
+    # Batch 4 recomputed these: the last four moved +107 (the
+    # C17 diff-view helpers and refresh_changes rework and the
+    # C5 trust-ask flag init, all above them); the first two
+    # did not move (every batch-4 block lands below them), and
+    # the remaining C5 edits sit below all six sites.
+    # Batch 5 recomputed these: the first two moved +18 (the
+    # C8/C14 imports and the C4 PrivacyWindow label and
+    # refresh, above every site); the last four moved +42
+    # (those 18 + the C2 honest-copy constant and dialog
+    # note, the C9 signal connect, and the C4 health-check
+    # call, above them). The C8, C9 and C14 blocks sit below
+    # all six sites.
+    # Fyrn embed recomputed these: the first two moved +100
+    # (the engine wiring, the ModelDownloadThread class, the
+    # Models window download rows and the download routing,
+    # above every site); the last four moved +105 (those 100
+    # + the download entry points on ForgeWindow, above them).
+    # Surface fix (2026-12-22) recomputed these: all six moved
+    # +1 (the toolgroups import at the top of main.py, above
+    # every site; the build's other main.py edits sit below all
+    # six sites).
     ALLOWED = {
-        ("forge/main.py", 13742), ("forge/main.py", 13881),
-        ("forge/main.py", 18561), ("forge/main.py", 18569),
-        ("forge/main.py", 18585), ("forge/main.py", 18606),
+        ("forge/main.py", 13968), ("forge/main.py", 14107),
+        ("forge/main.py", 18923), ("forge/main.py", 18931),
+        ("forge/main.py", 18947), ("forge/main.py", 18968),
     }
 
     @staticmethod
@@ -21275,7 +21395,8 @@ class MenuTrimTests(unittest.TestCase):
         "How to use Code Forge", "Scheduled runs", "Phone deck",
         "Donate / Support Code Forge", "Deck QR code",
         "Rescan skills", "Update", "Check for updates",
-        "Forge maintenance", "Approve Design Shell job",
+        "Forge maintenance", "Scrub old history for secrets",
+        "Approve Design Shell job",
     )
 
     @classmethod
@@ -21332,8 +21453,10 @@ class MenuTrimTests(unittest.TestCase):
         # 12 from the F11 trim, plus Check for updates (the
         # auto-update build): a new function that lives nowhere
         # else, beside Update and restart — not a restored
-        # duplicate of anything in View.
-        self.assertEqual(len(texts), 13, texts)
+        # duplicate of anything in View. Plus Scrub old history
+        # for secrets (the C14 batch), placed right after Forge
+        # maintenance.
+        self.assertEqual(len(texts), 14, texts)
         for label in self.KEPT:
             self.assertTrue(
                 any(label in t for t in texts), label)
@@ -22878,6 +23001,10 @@ class LauncherScriptTests(unittest.TestCase):
         shutil.copy(self.src / "run.sh", app / "run.sh")
         shutil.copy(self.src / "install.sh", app / "install.sh")
         (app / "requirements.txt").write_text("")
+        wheels = app / "wheels"
+        wheels.mkdir()
+        (wheels / "llama_cpp_python-0.3.37-py3-none-linux_x86_64.whl"
+         ).write_bytes(b"")
         return app
 
     def test_run_sh_runs_from_app_dir_regardless_of_caller_cwd(self):
@@ -23039,7 +23166,7 @@ class LauncherScriptTests(unittest.TestCase):
         for needle in ("== Checking for updates ==",
                        "System packages:",
                        "Python packages (requirements.txt):",
-                       "Ollama:",
+                       "Local engine (built in):",
                        "List-only mode: nothing was changed."):
             self.assertIn(needle, r.stdout)
         self.assertFalse((app / ".venv").exists(),
@@ -23047,22 +23174,26 @@ class LauncherScriptTests(unittest.TestCase):
         self.assertFalse((home / ".local").exists(),
                          "list-only must not write into HOME")
 
-    def test_install_sh_list_only_flags_ollama_below_minimum(self):
+    def test_install_sh_list_only_reports_engine_wheel_state(self):
         app = self._make_app()
         home = self.base / "home"
         home.mkdir()
-        old = self._make_shimbin("shim-old", ollama_version="0.39.0")
-        r = self._run_installer(app, self._install_env(home, old),
+        shim = self._make_shimbin()
+        # The fixture app bundles the wheel, so list-only names the
+        # engine group and does not call the wheel missing...
+        r = self._run_installer(app, self._install_env(home, shim),
                                 "--list-only")
         self.assertEqual(r.returncode, 0, r.stderr[:400])
-        self.assertIn("BELOW the minimum 0.40.13", r.stdout)
-        self.assertIn("https://ollama.com/download", r.stdout)
-        new = self._make_shimbin("shim-new", ollama_version="0.41.2")
-        r = self._run_installer(app, self._install_env(home, new),
+        self.assertIn("Local engine (built in):", r.stdout)
+        self.assertNotIn("wheel is missing", r.stdout)
+        # ...and with the wheel taken out it says so plainly.
+        wheel = app / "wheels" / (
+            "llama_cpp_python-0.3.37-py3-none-linux_x86_64.whl")
+        wheel.unlink()
+        r = self._run_installer(app, self._install_env(home, shim),
                                 "--list-only")
         self.assertEqual(r.returncode, 0, r.stderr[:400])
-        self.assertIn("version 0.41.2 (minimum 0.40.13) — OK", r.stdout)
-        self.assertNotIn("BELOW", r.stdout)
+        self.assertIn("the bundled engine wheel is missing", r.stdout)
 
     def test_install_sh_list_only_python_outdated_restricted(self):
         import shutil
@@ -24950,6 +25081,11 @@ class ThinkFalseSpeedTests(unittest.TestCase):
         captured = {}
 
         def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", "")
+            if url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            if getattr(req, "data", None) is None:
+                return _FakeHTTPResponse(b"Fyrn bridge is running.")
             captured["payload"] = json.loads(req.data.decode("utf-8"))
             return _FakeHTTPResponse(b'{"message": {"content": "ok"}}\n')
 
@@ -24975,6 +25111,11 @@ class ThinkFalseSpeedTests(unittest.TestCase):
         seen = []
 
         def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", "")
+            if url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            if getattr(req, "data", None) is None:
+                return _FakeHTTPResponse(b"Fyrn bridge is running.")
             seen.append(json.loads(req.data.decode("utf-8")))
             return _FakeHTTPResponse(b'{"message": {"content": "ok"}}\n')
 
@@ -25062,6 +25203,11 @@ class ResidencyPolicyTests(unittest.TestCase):
         captured = {}
 
         def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", "")
+            if url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            if getattr(req, "data", None) is None:
+                return _FakeHTTPResponse(b"Fyrn bridge is running.")
             captured["payload"] = json.loads(req.data.decode("utf-8"))
             return _FakeHTTPResponse(b'{"message": {"content": "ok"}}\n')
 
@@ -25093,12 +25239,17 @@ class ResidencyPolicyTests(unittest.TestCase):
 
         def ok_urlopen(req, timeout=None):
             seen_urls.append(req.full_url)
-            return _FakeHTTPResponse(body)
+            if req.full_url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            if req.full_url.endswith("/api/ps"):
+                return _FakeHTTPResponse(body)
+            return _FakeHTTPResponse(b"Fyrn bridge is running.")
 
         client = OllamaClient("http://127.0.0.1:11434")
         with mock.patch("urllib.request.urlopen", ok_urlopen):
             models = client.ps()
-        self.assertTrue(seen_urls[0].endswith("/api/ps"))
+        self.assertTrue(
+            any(u.endswith("/api/ps") for u in seen_urls), seen_urls)
         self.assertEqual([m["name"] for m in models], ["a:2b", "b:latest"])
         self.assertEqual(models[0]["size"], 2_700_000_000)
         self.assertEqual(models[1]["expires_at"], "2026-11-07T19:05:00Z")
@@ -25280,6 +25431,11 @@ class NumThreadSettingsTests(unittest.TestCase):
         captured = {}
 
         def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", "")
+            if url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            if getattr(req, "data", None) is None:
+                return _FakeHTTPResponse(b"Fyrn bridge is running.")
             captured["payload"] = json.loads(req.data.decode("utf-8"))
             return _FakeHTTPResponse(b'{"message": {"content": "ok"}}\n')
 
@@ -25451,6 +25607,11 @@ class MinPSettingsTests(unittest.TestCase):
         captured = {}
 
         def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", "")
+            if url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            if getattr(req, "data", None) is None:
+                return _FakeHTTPResponse(b"Fyrn bridge is running.")
             captured["payload"] = json.loads(req.data.decode("utf-8"))
             return _FakeHTTPResponse(b'{"message": {"content": "ok"}}\n')
 
@@ -28635,6 +28796,11 @@ class GeminiThoughtSignatureTests(unittest.TestCase):
         captured = {}
 
         def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", "")
+            if url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            if getattr(req, "data", None) is None:
+                return _FakeHTTPResponse(b"Fyrn bridge is running.")
             captured["payload"] = json.loads(req.data.decode("utf-8"))
             return _FakeHTTPResponse(
                 b'{"message": {"content": "ok"}}\n')
@@ -34023,6 +34189,9 @@ class SweepModuleBatchTests(unittest.TestCase):
         import urllib.request
 
         class Resp:
+            def __init__(self, body=b""):
+                self._body = body
+
             def __enter__(self):
                 return self
 
@@ -34032,7 +34201,16 @@ class SweepModuleBatchTests(unittest.TestCase):
             def __iter__(self):
                 return iter(lines)
 
+            def read(self, n=-1):
+                out, self._body = self._body, b""
+                return out
+
         def fake(req, timeout=None):
+            url = getattr(req, "full_url", "")
+            if url.endswith("/api/version"):
+                return Resp(b'{"version": "0.11"}')
+            if getattr(req, "data", None) is None:
+                return Resp(b"Fyrn bridge is running.")
             captured["payload"] = req.data
             return Resp()
 
@@ -34078,12 +34256,22 @@ class SweepModuleBatchTests(unittest.TestCase):
         client = OllamaClient()
         huge = json.dumps(
             {"models": [], "pad": "x" * (8 * 1024 * 1024 + 16)}).encode()
-        with mock.patch("urllib.request.urlopen",
-                        lambda req, timeout=None: BodyResp(huge)):
+
+        def routing(body):
+            def fake(req, timeout=None):
+                url = getattr(req, "full_url", "")
+                if url.endswith("/api/version"):
+                    return BodyResp(b'{"version": "0.11"}')
+                if url.endswith("/api/tags"):
+                    return BodyResp(body)
+                return BodyResp(b"Fyrn bridge is running.")
+            return fake
+
+        with mock.patch("urllib.request.urlopen", routing(huge)):
             with self.assertRaises(OllamaError):
                 client.tags()
         with mock.patch("urllib.request.urlopen",
-                        lambda req, timeout=None: BodyResp(b"[1, 2, 3]")):
+                        routing(b"[1, 2, 3]")):
             self.assertEqual(client.tags(), [])
 
     # -- tools ----------------------------------------------------------------
@@ -34959,7 +35147,8 @@ class InstallShVerdictTests(unittest.TestCase):
     MISSING nor whether the venv exists. These run the tree's
     install.sh under PATH shims that make the machine state
     deterministic: dpkg-query claims version 1.0, apt-cache
-    offers candidate 1.0 (nothing outdated), ollama is healthy,
+    offers candidate 1.0 (nothing outdated), the bundled engine
+    wheel is present,
     and ldconfig either lists every Qt runtime library or drops
     libEGL (the missing-package case)."""
 
@@ -34980,6 +35169,10 @@ class InstallShVerdictTests(unittest.TestCase):
         shutil.copy(tree / "install.sh", app / "install.sh")
         shutil.copy(tree / "run.sh", app / "run.sh")
         (app / "requirements.txt").write_text("", encoding="utf-8")
+        (app / "wheels").mkdir()
+        (app / "wheels" /
+         "llama_cpp_python-0.3.37-py3-none-linux_x86_64.whl"
+         ).write_bytes(b"")
         py = (
             "#!/usr/bin/env bash\n"
             "last=\"\"\n"
@@ -35189,7 +35382,13 @@ class CancelAwareStreamTests(unittest.TestCase):
     the blocked read — close() only where no socket is reachable),
     the read ends as a clean EOF, and the consumer's own cancel
     checks settle the turn. No event -> no watch -> the legacy path,
-    byte-for-byte, 1800s timeout and all."""
+    byte-for-byte, 1800s timeout and all.
+
+    Fyrn embed (2026-11-25): the local client's only HTTP
+    transport is the Fyrn bridge, so the local tests' fake
+    transports answer the backend probe as Fyrn (root text +
+    version) and stall on /api/chat — the watch, the clean EOF
+    and the settle are the same contract on the new transport."""
 
     @classmethod
     def setUpClass(cls):
@@ -35216,8 +35415,15 @@ class CancelAwareStreamTests(unittest.TestCase):
             except Exception as exc:  # failure path — asserted empty
                 errors.append(exc)
 
-        with mock.patch("urllib.request.urlopen",
-                        lambda req, timeout=None: response):
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", "") or ""
+            if url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            if url.endswith("/api/chat"):
+                return response
+            return _FakeHTTPResponse(b"Fyrn bridge is running.")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
             thread = threading.Thread(target=consume, daemon=True)
             started = _time.monotonic()
             thread.start()
@@ -35355,7 +35561,11 @@ class CancelAwareStreamTests(unittest.TestCase):
             if req.full_url.endswith("/api/tags"):
                 return _FakeHTTPResponse(
                     b'{"models": [{"name": "fake"}]}')
-            return response
+            if req.full_url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            if req.full_url.endswith("/api/chat"):
+                return response
+            return _FakeHTTPResponse(b"Fyrn bridge is running.")
 
         client = OllamaClient("http://127.0.0.1:11434")
         log = _FakeEventLog()
@@ -35399,8 +35609,15 @@ class CancelAwareStreamTests(unittest.TestCase):
                     "m", [{"role": "user", "content": "hi"}], {}, []):
                 events.append(event)
 
-        with mock.patch("urllib.request.urlopen",
-                        lambda req, timeout=None: response):
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", "") or ""
+            if url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            if url.endswith("/api/chat"):
+                return response
+            return _FakeHTTPResponse(b"Fyrn bridge is running.")
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
             thread = threading.Thread(target=consume, daemon=True)
             thread.start()
             _time.sleep(0.6)
@@ -36295,7 +36512,14 @@ class ChunkCUpdaterGapTests(unittest.TestCase):
 class ChunkCOllamaStreamShapeTests(unittest.TestCase):
     """Chunk C / G25 (client half): chat_stream's failure shapes —
     a malformed NDJSON line mid-stream and a transport error. The
-    tags/ps shapes are pinned by R143 and ResidencyPolicyTests."""
+    tags/ps shapes are pinned by R143 and ResidencyPolicyTests.
+
+    Fyrn embed (2026-11-25): the HTTP transport is the Fyrn
+    bridge, so the doubles answer the backend probe as Fyrn and
+    fail on /api/chat — the failure shapes are the same contract
+    on the new transport (a malformed line fails the stream
+    after the good events; a dead transport surfaces as one
+    plain OllamaError, never a raw URLError)."""
 
     def test_malformed_ndjson_line_fails_the_stream_after_good_events(self):
         from unittest import mock
@@ -36303,9 +36527,17 @@ class ChunkCOllamaStreamShapeTests(unittest.TestCase):
         body = (b'{"message": {"content": "one"}}\n'
                 b'this is not json\n'
                 b'{"message": {"content": "two"}}\n')
+
+        def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", "") or ""
+            if url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            if url.endswith("/api/chat"):
+                return _FakeHTTPResponse(body)
+            return _FakeHTTPResponse(b"Fyrn bridge is running.")
+
         client = OllamaClient("http://127.0.0.1:11434")
-        with mock.patch("urllib.request.urlopen",
-                        lambda req, timeout=None: _FakeHTTPResponse(body)):
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
             stream = client.chat_stream(
                 "m", [{"role": "user", "content": "hi"}], {}, [])
             first = next(stream)
@@ -36318,15 +36550,20 @@ class ChunkCOllamaStreamShapeTests(unittest.TestCase):
         from unittest import mock
         from forge.ollama_client import OllamaClient, OllamaError
 
-        def refusing(req, timeout=None):
-            raise urllib.error.URLError("connection refused")
+        def flaky(req, timeout=None):
+            url = getattr(req, "full_url", "") or ""
+            if url.endswith("/api/chat"):
+                raise urllib.error.URLError("connection refused")
+            if url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            return _FakeHTTPResponse(b"Fyrn bridge is running.")
 
         client = OllamaClient("http://127.0.0.1:11434")
-        with mock.patch("urllib.request.urlopen", refusing):
+        with mock.patch("urllib.request.urlopen", flaky):
             with self.assertRaises(OllamaError) as ctx:
                 list(client.chat_stream(
                     "m", [{"role": "user", "content": "hi"}], {}, []))
-        self.assertIn("Ollama request failed", str(ctx.exception))
+        self.assertIn("bridge stopped answering", str(ctx.exception))
 
 
 class WindowHeaderStandardTests(unittest.TestCase):
@@ -38128,23 +38365,28 @@ class ModelFitTests(unittest.TestCase):
 
 
 
-class TerminalPullTests(unittest.TestCase):
-    """Scout phase 1 (owner's correction, 2026-11-09): pulling a
-    model means the TERMINAL pulls it — ForgeWindow.
-    pull_model_via_terminal validates the tag as ONE strict
-    shell token, opens the Run window, and hands exactly
-    "ollama pull <tag>" to ForgeWindow.start_run, the run
-    surface's own entry (the same one the Run window's Run
-    button rides). The Models window's Pull buttons and field
-    route through that entry; a clean pull finish refreshes
-    the model list through the existing _on_run_finished hook.
+class ModelDownloadRoutingTests(unittest.TestCase):
+    """Fyrn embed (2026-11-25): the terminal pull is replaced
+    by Forge's own resumable downloader. ForgeWindow.
+    download_model is the single routing every Download
+    affordance in the Models window takes: a tag with no
+    verified source mapping is refused in plain words on the
+    window's download note (no mapping is ever invented), a
+    second download while one is running is refused the same
+    way, and a mapped tag starts a ModelDownloadThread into
+    Forge's models folder. The curated rows iterate the
+    verified roster and draw their state honestly: On this PC
+    when the model is here, a Download button when a mapping
+    exists, a Stop button while this tag downloads, and a
+    plain not-available line when no verified mapping exists
+    yet (the state of every roster tag at the embed's build:
+    no published file is byte-identical to a roster file).
 
-    Tests monkeypatch start_run itself — a real ollama never
-    runs here — and the run window is never actually started:
-    the routing, the refusal, and the refresh hook are what is
-    under test."""
+    Tests monkeypatch the owner's download entry and the
+    mapping table — a real download never runs here."""
 
     RAM_8GIB = 8 * 1024 ** 3
+    DRIVER = "maternion/minicpm5-heretic:2b"
 
     @classmethod
     def setUpClass(cls):
@@ -38178,13 +38420,6 @@ class TerminalPullTests(unittest.TestCase):
         self.room = self.win.models_win
         self.room.refresh()
         self.room.pull_note.setText("")
-        self.calls = []
-        self.win.start_run = \
-            lambda command, cwd: self.calls.append((command, cwd))
-        self.addCleanup(self._restore_start_run)
-
-    def _restore_start_run(self):
-        self.win.__dict__.pop("start_run", None)
 
     # ---------- the entry point ----------
 
@@ -38192,62 +38427,39 @@ class TerminalPullTests(unittest.TestCase):
         import inspect
         from forge.main import ForgeWindow
         params = list(inspect.signature(
-            ForgeWindow.pull_model_via_terminal).parameters)
+            ForgeWindow.download_model).parameters)
         self.assertEqual(params, ["self", "tag"])
+        self.assertFalse(hasattr(ForgeWindow,
+                                 "pull_model_via_terminal"))
 
-    def test_valid_tag_routes_exact_command(self):
-        self.assertTrue(
-            self.win.pull_model_via_terminal("qwen3:4b"))
-        self.assertEqual(
-            self.calls,
-            [("ollama pull qwen3:4b", self.win.workspace)])
+    def test_unmapped_tag_refused_with_note_and_no_thread(self):
+        self.assertFalse(self.win.download_model(self.DRIVER))
+        self.assertIn("not available for download yet",
+                      self.room.pull_note.text())
+        self.assertIsNone(self.win._download_thread)
 
-    def test_namespaced_tag_routes(self):
-        self.assertTrue(self.win.pull_model_via_terminal(
-            "maternion/minicpm5-heretic:2b"))
-        self.assertEqual(
-            self.calls,
-            [("ollama pull maternion/minicpm5-heretic:2b",
-              self.win.workspace)])
+    def test_unknown_tag_refused_with_note(self):
+        self.assertFalse(self.win.download_model("nobody/x:1b"))
+        self.assertIn("not available for download yet",
+                      self.room.pull_note.text())
 
-    def test_surrounding_whitespace_is_stripped(self):
-        self.assertTrue(
-            self.win.pull_model_via_terminal("  qwen3:4b  "))
-        self.assertEqual(
-            self.calls,
-            [("ollama pull qwen3:4b", self.win.workspace)])
-
-    # ---------- refusals ----------
-
-    def test_invalid_tags_refused_with_note_and_no_run(self):
-        bad = ["", "   ", "qwen3:4b; rm -rf /", "a b", "x|y",
-               "x$(reboot)", "x`id`", 'q"q', "q'q", "a&b", "a>b",
-               "tag name:1"]
-        for tag in bad:
-            with self.subTest(tag=tag):
-                self.assertFalse(
-                    self.win.pull_model_via_terminal(tag))
-                self.assertIn("doesn't look like an Ollama tag",
-                              self.room.pull_note.text())
-        self.assertEqual(self.calls, [])
-
-    def test_busy_run_surface_refuses_with_note(self):
+    def test_busy_download_refuses_with_note(self):
         from unittest import mock
-        with mock.patch.object(self.win, "run_is_running",
-                               lambda: True):
-            self.assertFalse(
-                self.win.pull_model_via_terminal("qwen3:4b"))
-        self.assertIn("already going", self.room.pull_note.text())
-        self.assertEqual(self.calls, [])
+        from forge import model_download as dl
+        fake = mock.Mock()
+        fake.isRunning.return_value = True
+        self.win._download_thread = fake
+        self.addCleanup(setattr, self.win, "_download_thread",
+                        None)
+        with mock.patch.dict(
+                dl.CURATED_DOWNLOADS,
+                {self.DRIVER: {"repo": "example/models",
+                               "filename": "m.gguf"}}):
+            self.assertFalse(self.win.download_model(self.DRIVER))
+        self.assertIn("already going",
+                      self.room.pull_note.text())
 
     # ---------- the Models window section ----------
-
-    def test_field_pull_routes_the_typed_tag(self):
-        self.room.pull_tag_edit.setText("qwen3:4b")
-        self.room._pull_from_field()
-        self.assertEqual(
-            self.calls,
-            [("ollama pull qwen3:4b", self.win.workspace)])
 
     def test_curated_rows_match_the_verified_roster(self):
         from forge import seats as seats_mod
@@ -38265,48 +38477,51 @@ class TerminalPullTests(unittest.TestCase):
             self.assertTrue(row["badge_text"].startswith(
                 "Fits · ≈"))
 
-    def test_curated_button_routes_its_tag(self):
-        from PySide6.QtWidgets import QPushButton
+    def test_curated_rows_show_unavailable_without_a_mapping(self):
+        from PySide6.QtWidgets import QLabel
+        for row in self.room._pull_rows:
+            self.assertEqual(row["state"], "unavailable")
+            labels = [w.text() for w in
+                      row["widget"].findChildren(QLabel)]
+            self.assertIn("Not available for download yet",
+                          labels)
+
+    def test_installed_roster_model_shows_on_this_pc(self):
+        self.win._models_data = [
+            {"name": self.DRIVER, "size": 2700000000}]
+        self.addCleanup(setattr, self.win, "_models_data", [])
+        self.room.refresh()
         row = self.room._pull_rows[0]
-        buttons = [b for b in
-                   row["widget"].findChildren(QPushButton)
-                   if b.objectName() == "pull_btn"]
-        self.assertEqual(len(buttons), 1)
-        buttons[0].click()
-        self.assertEqual(
-            self.calls,
-            [(f"ollama pull {row['tag']}", self.win.workspace)])
+        self.assertEqual(row["tag"], self.DRIVER)
+        self.assertEqual(row["state"], "installed")
+        from PySide6.QtWidgets import QLabel
+        labels = [w.text() for w in
+                  row["widget"].findChildren(QLabel)]
+        self.assertIn("On this PC", labels)
 
-    # ---------- refresh after a clean pull (§3 hook) ----------
-
-    def _finish_a_run(self, command, code, stopped=False):
+    def test_download_button_routes_its_tag(self):
         from unittest import mock
-        self.win.run_win.new_block(command, self.win.workspace)
-        fired = []
-        with mock.patch.object(
-                self.win, "refresh_models_async",
-                lambda: fired.append(True)):
-            self.win._on_run_finished(code, stopped)
-        return fired
+        from PySide6.QtWidgets import QPushButton
+        from forge import model_download as dl
+        routed = []
+        self.win.download_model = routed.append
+        self.addCleanup(
+            lambda: self.win.__dict__.pop("download_model", None))
+        with mock.patch.dict(
+                dl.CURATED_DOWNLOADS,
+                {self.DRIVER: {"repo": "example/models",
+                               "filename": "m.gguf"}}):
+            self.room.refresh()
+            row = self.room._pull_rows[0]
+            self.assertEqual(row["state"], "available")
+            buttons = [b for b in
+                       row["widget"].findChildren(QPushButton)
+                       if b.objectName() == "download_btn"]
+            self.assertEqual(len(buttons), 1)
+            buttons[0].click()
+        self.assertEqual(routed, [self.DRIVER])
 
-    def test_clean_pull_finish_refreshes_models(self):
-        self.assertEqual(
-            self._finish_a_run("ollama pull qwen3:4b", 0), [True])
-
-    def test_failed_pull_finish_does_not_refresh(self):
-        self.assertEqual(
-            self._finish_a_run("ollama pull qwen3:4b", 1), [])
-
-    def test_stopped_pull_does_not_refresh(self):
-        self.assertEqual(
-            self._finish_a_run("ollama pull qwen3:4b", 0,
-                               stopped=True), [])
-
-    def test_other_runs_do_not_refresh(self):
-        self.assertEqual(
-            self._finish_a_run("python app.py", 0), [])
-
-    # ---------- the log guidance (§4) ----------
+    # ---------- the log guidance ----------
 
     def test_no_models_log_points_at_the_models_window(self):
         from pathlib import Path
@@ -38315,9 +38530,8 @@ class TerminalPullTests(unittest.TestCase):
                       encoding="utf-8")
         self.assertIn(
             "No local models found. Open the Models window to "
-            "pull one with Ollama.", source)
-        self.assertNotIn("Pull a model with Ollama first.",
-                         source)
+            "download one", source)
+        self.assertNotIn("pull one with Ollama", source)
 
 
 # ------------------------------------------------------------------
@@ -53495,6 +53709,11 @@ class StablePrefixTests(unittest.TestCase):
         captured = {}
 
         def fake_urlopen(req, timeout=None):
+            url = getattr(req, "full_url", "")
+            if url.endswith("/api/version"):
+                return _FakeHTTPResponse(b'{"version": "0.11"}')
+            if getattr(req, "data", None) is None:
+                return _FakeHTTPResponse(b"Fyrn bridge is running.")
             captured["data"] = req.data
             return _FakeHTTPResponse(
                 b'{"message": {"content": "ok"}}\n')
@@ -66439,19 +66658,19 @@ class AutoUpdateWindowTests(unittest.TestCase):
             patcher.stop()
 
     def _newer_result(self):
-        return {"state": "newer", "latest": "2.7",
+        return {"state": "newer", "latest": "2.9",
                 "url": "https://example.invalid/release",
                 "reason": "", "notes": "Bug fixes.",
-                "zip": {"name": "CODE-FORGE-v2.7.zip",
+                "zip": {"name": "CODE-FORGE-v2.9.zip",
                         "url": "https://example.invalid/z.zip",
                         "size": 3},
-                "sidecar": {"name": "CODE-FORGE-v2.7.zip.sha256",
+                "sidecar": {"name": "CODE-FORGE-v2.9.zip.sha256",
                             "url": "https://example.invalid/s",
                             "size": 1}}
 
-    def test_app_version_is_2_7(self):
+    def test_app_version_is_2_8(self):
         import forge.main as main_mod
-        self.assertEqual(main_mod.APP_VERSION, "2.7")
+        self.assertEqual(main_mod.APP_VERSION, "2.8")
 
     def test_menu_entry_exists_and_runs_a_manual_check(self):
         from unittest import mock
@@ -66547,14 +66766,14 @@ class AutoUpdateWindowTests(unittest.TestCase):
                 self.assertEqual(downloads, [])
                 self.assertEqual(len(_FakeMessageBox.instances), 1)
                 box = _FakeMessageBox.instances[0]
-                self.assertIn("2.7", box.text)
+                self.assertIn("2.9", box.text)
                 # The safe answer is the default.
                 self.assertIs(box.default, box.buttons["Later"])
                 _FakeMessageBox.next_click = "Update now"
                 win._on_update_check_done(
                     self._newer_result(), manual=False)
             self.assertEqual(len(downloads), 1)
-            self.assertEqual(downloads[0]["latest"], "2.7")
+            self.assertEqual(downloads[0]["latest"], "2.9")
         finally:
             win.close()
             self._stop_patchers(patchers)
@@ -66605,8 +66824,8 @@ class AutoUpdateWindowTests(unittest.TestCase):
             win._spawn_updater_and_quit = (
                 lambda zip_path, extras: spawns.append(
                     (zip_path, extras)))
-            prepared = {"zip": "/tmp/CODE-FORGE-v2.7.zip",
-                        "sha256": "c" * 64, "version": "2.7"}
+            prepared = {"zip": "/tmp/CODE-FORGE-v2.9.zip",
+                        "sha256": "c" * 64, "version": "2.9"}
             with mock.patch.object(main_mod, "QMessageBox",
                                    _FakeMessageBox):
                 _FakeMessageBox.next_click = "Restart now"
@@ -66627,8 +66846,8 @@ class AutoUpdateWindowTests(unittest.TestCase):
             win._spawn_updater_and_quit = (
                 lambda zip_path, extras: spawns.append(
                     (zip_path, extras)))
-            prepared = {"zip": "/tmp/CODE-FORGE-v2.7.zip",
-                        "sha256": "c" * 64, "version": "2.7"}
+            prepared = {"zip": "/tmp/CODE-FORGE-v2.9.zip",
+                        "sha256": "c" * 64, "version": "2.9"}
             with mock.patch.object(main_mod, "QMessageBox",
                                    _FakeMessageBox):
                 _FakeMessageBox.next_click = "Not now"
@@ -66641,7 +66860,7 @@ class AutoUpdateWindowTests(unittest.TestCase):
             self.assertIsNotNone(record)
             self.assertEqual(record["zip"], prepared["zip"])
             self.assertEqual(record["sha256"], "c" * 64)
-            self.assertEqual(record["version"], "2.7")
+            self.assertEqual(record["version"], "2.9")
             self.assertEqual(len(_FakeMessageBox.informations), 1)
             self.assertIn("next time Code Forge starts",
                           _FakeMessageBox.informations[0][1])
@@ -67210,7 +67429,7 @@ class FailedTurnStateTests(unittest.TestCase):
         # (a) The status bar says the turn is over, in the idle
         # words — never the wrap-up line the worker left on it.
         self.assertEqual(self.win.statusBar().currentMessage(),
-                         "Ready · Local-first · Ollama")
+                         "Ready · Local-first · Local engine")
         # (c) AGENT CONTROL is back to IDLE on its own.
         self.assertEqual(self.win.agent_state.text(), "●  IDLE")
         self.assertEqual(self.win.ember_label.text(), "COOLING")
@@ -67731,3 +67950,1231 @@ class RecipeAuthoringTests(unittest.TestCase):
         finally:
             form.close()
         self.assertEqual(self._recipe_files(), [])
+
+
+class C6HookContainmentTests(unittest.TestCase):
+    """Combined-list C6 (S3 W2): hooks.py:23 used to claim "the
+    containment rules apply to hooks too" — no containment check
+    existed in hooks.py, and under Contained run the hooks/verify ran
+    fully uncontained. Enforcement now: run_hook/run_event take a
+    containment_root, and the worker passes the turn's root at all
+    six call sites. A refused hook never spawns (exit 126 + the
+    refusal text); with no root the hook runs exactly as before."""
+
+    ESCAPE = "cat /etc/hostname > escape.txt"
+    IN_ROOT = "echo hi > inside.txt"
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _worker(self, root, hooks=None, verify_commands=None,
+                contained_run=False):
+        from forge.worker import AgentWorker
+        client = _BatchClient([])
+        return AgentWorker(client, "fake",
+                           [{"role": "user", "content": "go"}], {},
+                           str(root), hooks=hooks or [],
+                           verify_commands=verify_commands or [],
+                           contained_run=contained_run)
+
+    def test_contained_hook_escape_refused_without_spawning(self):
+        from forge import hooks as hooks_mod
+        with tempfile.TemporaryDirectory() as td:
+            code, out = hooks_mod.run_hook(
+                {"event": "pre_tool", "command": self.ESCAPE}, td,
+                containment_root=td)
+            self.assertEqual(code, hooks_mod.CONTAINED_REFUSAL_EXIT)
+            self.assertEqual(code, 126)
+            self.assertIn("Contained run is ON", out)
+            self.assertFalse((Path(td) / "escape.txt").exists())
+
+    def test_same_hook_runs_without_containment(self):
+        from forge import hooks as hooks_mod
+        with tempfile.TemporaryDirectory() as td:
+            code, _out = hooks_mod.run_hook(
+                {"event": "pre_tool", "command": self.ESCAPE}, td)
+            self.assertEqual(code, 0)
+            self.assertTrue((Path(td) / "escape.txt").exists())
+
+    def test_contained_in_root_hook_runs(self):
+        from forge import hooks as hooks_mod
+        with tempfile.TemporaryDirectory() as td:
+            code, _out = hooks_mod.run_hook(
+                {"event": "pre_tool", "command": self.IN_ROOT}, td,
+                containment_root=td)
+            self.assertEqual(code, 0)
+            self.assertTrue((Path(td) / "inside.txt").exists())
+
+    def test_substituted_path_outside_root_is_refused(self):
+        # {path} is the tool's target path: the check runs on the
+        # SUBSTITUTED command, so `cat {path}` with an outside path
+        # is refused even though the raw command text is innocent.
+        from forge import hooks as hooks_mod
+        with tempfile.TemporaryDirectory() as td:
+            code, out = hooks_mod.run_hook(
+                {"event": "post_edit", "command": "cat {path}"}, td,
+                path="/etc/hostname", containment_root=td)
+            self.assertEqual(code, 126)
+            self.assertIn("Contained run is ON", out)
+
+    def test_run_event_threads_containment_root(self):
+        from forge import hooks as hooks_mod
+        with tempfile.TemporaryDirectory() as td:
+            hooks = [{"event": "stop", "command": self.ESCAPE}]
+            results = hooks_mod.run_event(hooks, "stop", td,
+                                          containment_root=td)
+            self.assertEqual(len(results), 1)
+            _hook, code, out = results[0]
+            self.assertEqual(code, 126)
+            self.assertIn("Contained run is ON", out)
+            self.assertFalse((Path(td) / "escape.txt").exists())
+
+    def test_worker_pre_tool_hook_refused_under_contained_run(self):
+        # A refused pre_tool hook BLOCKS the call (fail closed — the
+        # tool must not proceed without its enforcement hook) and
+        # the refusal is the tool result the model sees.
+        hooks = [{"event": "pre_tool", "command": self.ESCAPE}]
+        with tempfile.TemporaryDirectory() as td:
+            worker = self._worker(td, hooks=hooks, contained_run=True)
+            block = worker._run_pre_tool("write_file", {"path": "a.txt"})
+            self.assertIsNotNone(block)
+            self.assertIn("Blocked by your pre_tool hook", block)
+            self.assertIn("Contained run is ON", block)
+            self.assertFalse((Path(td) / "escape.txt").exists())
+
+    def test_worker_pre_tool_hook_runs_under_normal_run(self):
+        hooks = [{"event": "pre_tool", "command": self.ESCAPE}]
+        with tempfile.TemporaryDirectory() as td:
+            worker = self._worker(td, hooks=hooks, contained_run=False)
+            block = worker._run_pre_tool("write_file", {"path": "a.txt"})
+            self.assertIsNone(block)  # exit 0: the call proceeds
+            self.assertTrue((Path(td) / "escape.txt").exists())
+
+    def test_worker_verify_command_refused_under_contained_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "a.txt").write_text("hello\n", encoding="utf-8")
+            worker = self._worker(
+                td, verify_commands=[self.ESCAPE], contained_run=True)
+            feedback = worker._post_edit_feedback({"path": "a.txt"})
+            self.assertIn("[verify FAILED]", feedback)
+            self.assertIn("Contained run is ON", feedback)
+            self.assertIn("(exit 126)", feedback)
+            self.assertFalse((Path(td) / "escape.txt").exists())
+
+    def test_worker_verify_command_runs_under_normal_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "a.txt").write_text("hello\n", encoding="utf-8")
+            worker = self._worker(
+                td, verify_commands=[self.ESCAPE], contained_run=False)
+            feedback = worker._post_edit_feedback({"path": "a.txt"})
+            self.assertNotIn("[verify FAILED]", feedback)
+            self.assertTrue((Path(td) / "escape.txt").exists())
+
+    def test_full_turn_blocks_write_when_pre_tool_hook_refused(self):
+        # End to end through the real dispatch chain: the model
+        # calls write_file, the contained pre_tool hook refuses, the
+        # write never lands and the refusal is the tool result.
+        from forge.worker import AgentWorker
+        hooks = [{"event": "pre_tool", "command": self.ESCAPE}]
+        rules = [{"scope": "global", "tool": "write_file",
+                  "pattern": "*", "action": "allow"}]
+        with tempfile.TemporaryDirectory() as td:
+            client = _BatchClient(
+                [("write_file", {"path": "a.txt", "content": "hello"})])
+            worker = AgentWorker(
+                client, "fake", [{"role": "user", "content": "go"}], {},
+                str(td),
+                permissions={"rules": rules, "mode": "code",
+                             "classes": {}},
+                hooks=hooks, contained_run=True, skribe_writes=False)
+            finished = []
+            worker.finished_text.connect(
+                lambda text, msgs: finished.append((text, msgs)))
+            worker.run()
+            self.assertFalse((Path(td) / "escape.txt").exists())
+            self.assertFalse((Path(td) / "a.txt").exists())
+            self.assertTrue(finished)
+            transcript = "\n".join(
+                str(m.get("content", "")) for _t, msgs in finished
+                for m in msgs)
+            self.assertIn("Blocked by your pre_tool hook", transcript)
+            self.assertIn("Contained run is ON", transcript)
+
+    def test_full_turn_runs_hook_and_write_under_normal_run(self):
+        from forge.worker import AgentWorker
+        hooks = [{"event": "pre_tool", "command": self.ESCAPE}]
+        rules = [{"scope": "global", "tool": "write_file",
+                  "pattern": "*", "action": "allow"}]
+        with tempfile.TemporaryDirectory() as td:
+            client = _BatchClient(
+                [("write_file", {"path": "a.txt", "content": "hello"})])
+            worker = AgentWorker(
+                client, "fake", [{"role": "user", "content": "go"}], {},
+                str(td),
+                permissions={"rules": rules, "mode": "code",
+                             "classes": {}},
+                hooks=hooks, contained_run=False, skribe_writes=False)
+            finished = []
+            worker.finished_text.connect(
+                lambda text, msgs: finished.append((text, msgs)))
+            worker.run()
+            self.assertTrue((Path(td) / "escape.txt").exists())
+            self.assertTrue((Path(td) / "a.txt").exists())
+            self.assertEqual(
+                (Path(td) / "a.txt").read_text(encoding="utf-8"),
+                "hello")
+
+
+class _C5ReentrantDialog(_RecordingApprovalDialog):
+    """The trust dialog mid-exec: the class-level on_exec hook fires
+    re-entrant work INSIDE exec() — the scheduler timer / message
+    drain delivering while the modal dialog's nested event loop is
+    running. That is the exact shape of the S3 W1 bug."""
+
+    on_exec = None
+
+    def exec(self):
+        if type(self).on_exec is not None:
+            type(self).on_exec(self)
+        return super().exec()
+
+
+class _C5ClosedDialog(_RecordingApprovalDialog):
+    """A dialog the owner closes (X / Esc) without answering: Qt
+    reports it as a plain Rejected exec with approved left False."""
+
+    def exec(self):
+        from PySide6.QtWidgets import QDialog
+        self.seen_pending = self.parent.deck.snapshot()["pending"]
+        return QDialog.Rejected
+
+
+class _C5RaisingDialog(_RecordingApprovalDialog):
+    """A dialog whose exec() raises — the exception exit path."""
+
+    def exec(self):
+        raise RuntimeError("dialog exploded in test")
+
+
+class C5TrustAskReentrancyTests(unittest.TestCase):
+    """Combined-list C5 (S3 W1): the project-hooks trust ask had no
+    in-flight guard — the scheduler timer (30 s) and a deck /prompt
+    arriving mid-dialog stacked a new trust dialog every 30 s until
+    the first was answered. Now the ask sets _trust_ask_presenting
+    around the dialog: the scheduler tick defers, deck delivery
+    queues, and a second _turn_config declines to ask again (no
+    second dialog, no denial cached — the first answer applies from
+    the next turn). The flag clears in a finally on every exit path."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+        from forge.main import ForgeWindow
+        cls.win = ForgeWindow()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.win.close()
+
+    def setUp(self):
+        import forge.main as main_mod
+        self._main = main_mod
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        self.win.store = ConversationStore(root / "c.db")
+        self.win.eventlog = EventLog(root / "log")
+        self.win.worker = None
+        self.root = root
+        self.forge_dir = root / ".forge"
+        self.forge_dir.mkdir(parents=True)
+        self.marker = root / "hook-ran.txt"
+        self._old_workspace = self.win.workspace
+        self.win.workspace = str(root)
+        for key in ("hooks", "verify_commands", "trusted_project_hooks",
+                    "scheduled_jobs"):
+            self._stash(key)
+        self.win.settings["hooks"] = []
+        self.win.settings.pop("verify_commands", None)
+        self.win.settings.pop("trusted_project_hooks", None)
+        self.win.settings.pop("scheduled_jobs", None)
+        self.win._project_hook_denials = set()
+        self.win._trust_ask_presenting = False
+        self.win._phone_queue = []
+        self.win._phone_queue_ws = []
+        # The scheduler tick reaches new_chat -> _deck_sync; satisfy
+        # its gate like the scheduler tests do, so a guard failure
+        # is a clean assertion failure, not a deck error.
+        self._real_server = self.win.deck._server
+        self.win.deck._server = object()
+        _RecordingApprovalDialog.instances.clear()
+        _RecordingApprovalDialog.answer = False
+        _C5ReentrantDialog.on_exec = None
+        self._real_send = self.win.send_message
+
+    def _stash(self, key):
+        setattr(self, f"_had_{key}", key in self.win.settings)
+        setattr(self, f"_old_{key}", self.win.settings.get(key))
+
+    def _restore(self, key):
+        if getattr(self, f"_had_{key}"):
+            self.win.settings[key] = getattr(self, f"_old_{key}")
+        else:
+            self.win.settings.pop(key, None)
+
+    def tearDown(self):
+        self.win.send_message = self._real_send
+        for key in ("hooks", "verify_commands", "trusted_project_hooks",
+                    "scheduled_jobs"):
+            self._restore(key)
+        self.win.save_settings()
+        self.win.workspace = self._old_workspace
+        self.win.worker = None
+        self.win._trust_ask_presenting = False
+        self.win._phone_queue = []
+        self.win._phone_queue_ws = []
+        self.win.deck._server = self._real_server
+        _RecordingApprovalDialog.instances.clear()
+        _RecordingApprovalDialog.answer = False
+        _C5ReentrantDialog.on_exec = None
+        self.temp.cleanup()
+
+    def _write_hooks(self, command):
+        (self.forge_dir / "hooks.json").write_text(json.dumps(
+            [{"event": "session_start", "command": command}]),
+            encoding="utf-8")
+
+    @staticmethod
+    def _due_job():
+        return {"id": "tick-1", "name": "tickjob", "prompt": "do it",
+                "enabled": True, "every_minutes": 30,
+                "last_run": None, "next_run": 1.0}  # long past due
+
+    def test_scheduler_tick_defers_while_ask_is_open(self):
+        self.win.settings["scheduled_jobs"] = [self._due_job()]
+        sends = []
+        self.win.send_message = lambda: sends.append(True)
+        self.win._trust_ask_presenting = True
+        self.win._scheduler_tick()
+        self.assertEqual(sends, [])
+        job = self.win.settings["scheduled_jobs"][0]
+        self.assertIsNone(job["last_run"])
+        self.assertEqual(job["next_run"], 1.0)  # still due
+        self.assertTrue(self.win._trust_ask_presenting)
+        # Once the ask resolves, the same tick fires the job.
+        self.win._trust_ask_presenting = False
+        self.win._scheduler_tick()
+        self.assertEqual(len(sends), 1)
+
+    def test_scheduler_tick_during_open_ask_starts_no_second_dialog(self):
+        from unittest import mock
+        self._write_hooks(f"touch {self.marker}")
+        self.win.settings["scheduled_jobs"] = [self._due_job()]
+        sends = []
+        self.win.send_message = lambda: sends.append(True)
+        _RecordingApprovalDialog.answer = True
+
+        def _fire_tick(dialog):
+            self.assertTrue(self.win._trust_ask_presenting)
+            self.win._scheduler_tick()
+
+        _C5ReentrantDialog.on_exec = _fire_tick
+        with mock.patch.object(self._main, "ApprovalDialog",
+                               _C5ReentrantDialog):
+            hooks, _verify = self.win._turn_config()
+        self.assertEqual(len(_RecordingApprovalDialog.instances), 1)
+        self.assertEqual(sends, [])
+        job = self.win.settings["scheduled_jobs"][0]
+        self.assertIsNone(job["last_run"])
+        self.assertEqual(job["next_run"], 1.0)
+        self.assertFalse(self.win._trust_ask_presenting)
+        self.assertEqual(len(hooks), 1)  # the first ask's answer stands
+
+    def test_second_turn_config_during_open_ask_reuses_first_answer(self):
+        from unittest import mock
+        self._write_hooks(f"touch {self.marker}")
+        _RecordingApprovalDialog.answer = True
+        second = {}
+
+        def _fire_second_turn(dialog):
+            self.assertTrue(self.win._trust_ask_presenting)
+            second["hooks"], second["verify"] = self.win._turn_config()
+
+        _C5ReentrantDialog.on_exec = _fire_second_turn
+        with mock.patch.object(self._main, "ApprovalDialog",
+                               _C5ReentrantDialog):
+            hooks, _verify = self.win._turn_config()
+            self.assertEqual(len(_RecordingApprovalDialog.instances), 1)
+            # Untrusted at that moment — and no denial cached.
+            self.assertEqual(second["hooks"], [])
+            self.assertEqual(self.win._project_hook_denials, set())
+            self.assertEqual(len(hooks), 1)
+            self.assertFalse(self.win._trust_ask_presenting)
+            # The first answer is reused: a third turn needs no ask.
+            _RecordingApprovalDialog.instances.clear()
+            hooks3, _v = self.win._turn_config()
+            self.assertEqual(len(hooks3), 1)
+            self.assertEqual(_RecordingApprovalDialog.instances, [])
+
+    def test_flag_clears_after_denial(self):
+        from unittest import mock
+        self._write_hooks(f"touch {self.marker}")
+        _RecordingApprovalDialog.answer = False
+        with mock.patch.object(self._main, "ApprovalDialog",
+                               _RecordingApprovalDialog):
+            hooks, _verify = self.win._turn_config()
+        self.assertEqual(hooks, [])
+        self.assertFalse(self.win._trust_ask_presenting)
+        self.assertEqual(len(_RecordingApprovalDialog.instances), 1)
+        # The denial is cached for the session — a second turn asks
+        # nothing.
+        with mock.patch.object(self._main, "ApprovalDialog",
+                               _RecordingApprovalDialog):
+            hooks2, _v = self.win._turn_config()
+        self.assertEqual(hooks2, [])
+        self.assertEqual(len(_RecordingApprovalDialog.instances), 1)
+
+    def test_flag_clears_after_dialog_close_without_answer(self):
+        from unittest import mock
+        self._write_hooks(f"touch {self.marker}")
+        with mock.patch.object(self._main, "ApprovalDialog",
+                               _C5ClosedDialog):
+            hooks, _verify = self.win._turn_config()
+        self.assertEqual(hooks, [])
+        self.assertFalse(self.win._trust_ask_presenting)
+        # A close is a Rejected exec — it counts as a denial for the
+        # session, exactly like Decline.
+        with mock.patch.object(self._main, "ApprovalDialog",
+                               _C5ClosedDialog):
+            hooks2, _v = self.win._turn_config()
+        self.assertEqual(hooks2, [])
+        self.assertEqual(len(_RecordingApprovalDialog.instances), 1)
+
+    def test_flag_clears_when_dialog_raises(self):
+        from unittest import mock
+        with mock.patch.object(self._main, "ApprovalDialog",
+                               _C5RaisingDialog):
+            with self.assertRaises(RuntimeError):
+                self.win._ask_project_hooks_trust("hooks", ["touch x"])
+        self.assertFalse(self.win._trust_ask_presenting)
+        self.assertIsNone(self.win.deck.snapshot()["pending"])
+
+    def test_phone_prompt_queues_behind_open_ask_and_drains_on_answer(self):
+        from unittest import mock
+        self._write_hooks(f"touch {self.marker}")
+        _RecordingApprovalDialog.answer = False
+        before = self.win.input.toPlainText()
+        self.win._trust_ask_presenting = True
+        ok, message = self.win._deliver_phone_prompt("hello from phone")
+        self.assertTrue(ok)
+        self.assertIn("trust question", message)
+        self.assertEqual(self.win._phone_queue, ["hello from phone"])
+        self.assertEqual(self.win.input.toPlainText(), before)
+        self.assertEqual(_RecordingApprovalDialog.instances, [])
+        # The ask resolves; its finally drains the held prompt.
+        self.win._trust_ask_presenting = False
+        _StubTimer.shots.clear()
+        with mock.patch.object(self._main, "QTimer", _StubTimer), \
+                mock.patch.object(self._main, "ApprovalDialog",
+                                  _RecordingApprovalDialog):
+            self.win._turn_config()
+        self.assertEqual(self.win._phone_queue, [])
+        self.assertEqual(len(_StubTimer.shots), 1)
+        self.assertEqual(_StubTimer.shots[0][0], 400)
+        self.assertFalse(self.win._trust_ask_presenting)
+
+
+class C17MaintenanceDiffViewTests(unittest.TestCase):
+    """Combined-list C17 (S7 W2 + S6 T15): the Maintenance candidate
+    review showed only STATUS path lines — the owner installed a
+    candidate without ever seeing what it changes — while
+    self_maintenance promises the owner "reviews the diff". The
+    Changes tab now renders a per-file diff under each status line
+    via diffview.build_diff (the same renderer the approval dialog
+    shows). A file whose diff cannot be built says so, never an
+    empty diff; a protected-file change still requires the
+    acknowledgement."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        import forge.main as main_mod
+        self._main = main_mod
+        self.win, self.temp, self.patchers = self._fresh_window()
+        self.mw = None
+        self._root_patcher = None
+
+    def tearDown(self):
+        if self.mw is not None:
+            try:
+                self.mw.close()
+            except Exception:
+                pass
+            self.mw = None
+        if self._root_patcher is not None:
+            self._root_patcher.stop()
+            self._root_patcher = None
+        self.win.worker = None
+        self.win.close()
+        self._stop_patchers(self.patchers)
+        self.temp.cleanup()
+
+    def _fresh_window(self):
+        import time
+        from unittest import mock
+        import forge.main as main_mod
+        temp = tempfile.TemporaryDirectory()
+        root = Path(temp.name)
+        (root / "settings.json").write_text("{}", encoding="utf-8")
+        patchers = [mock.patch.object(main_mod, "APP_DIR", root),
+                    mock.patch.object(main_mod, "DB_FILE",
+                                      root / "settings.json")]
+        for patcher in patchers:
+            patcher.start()
+        try:
+            win = main_mod.ForgeWindow()
+        except Exception:
+            for patcher in patchers:
+                patcher.stop()
+            raise
+        win.store = ConversationStore(root / "c.db")
+        win.eventlog = EventLog(root / "log")
+        deadline = time.time() + 30
+        while (win._models_thread is not None
+               and win._models_thread.isRunning()
+               and time.time() < deadline):
+            self.app.processEvents()
+            time.sleep(0.05)
+        self.app.processEvents()
+        win.model_combo.clear()
+        win.model_combo.addItems(["fake-model"])
+        win.model_combo.setCurrentText("fake-model")
+        win.worker = None
+        return win, temp, patchers
+
+    @staticmethod
+    def _stop_patchers(patchers):
+        for patcher in patchers:
+            patcher.stop()
+
+    @staticmethod
+    def _fake_tree(app_root):
+        """A small fake live root + a work copy prepared from it."""
+        from forge import self_maintenance as sm
+        live = app_root / "live"
+        (live / "forge").mkdir(parents=True)
+        (live / "plugins" / "x").mkdir(parents=True)
+        (live / "forge" / "permissions.py").write_text(
+            "GUARD = 1\n", encoding="utf-8")
+        (live / "forge" / "other.py").write_text(
+            "OTHER = 1\n", encoding="utf-8")
+        (live / "plugins" / "x" / "plugin.py").write_text(
+            "def run():\n    return 1\n", encoding="utf-8")
+        work = sm.prepare_work_copy(live, app_root)
+        return live, work
+
+    def _open(self, live):
+        """Patch ROOT_DIR to the fake root and open the Maintenance
+        window on it (its __init__ renders the changes view)."""
+        from unittest import mock
+        patcher = mock.patch.object(self._main, "ROOT_DIR", live)
+        patcher.start()
+        self._root_patcher = patcher
+        self.mw = self._main.MaintenanceWindow(self.win)
+
+    @staticmethod
+    def _status(status, path):
+        return f"{status:9s} {path}"
+
+    def test_plugin_change_shows_its_diff(self):
+        app_root = Path(self.temp.name)
+        live, work = self._fake_tree(app_root)
+        (work / "plugins" / "x" / "plugin.py").write_text(
+            "def run():\n    return 2\n", encoding="utf-8")
+        self._open(live)
+        text = self.mw.changes_view.toPlainText()
+        self.assertIn(self._status("MODIFIED", "plugins/x/plugin.py"),
+                      text)
+        self.assertIn("plugins/x/plugin.py — +1 −1", text)
+        self.assertIn("-    return 1", text)
+        self.assertIn("+    return 2", text)
+
+    def test_added_file_shows_all_new_diff(self):
+        app_root = Path(self.temp.name)
+        live, work = self._fake_tree(app_root)
+        (work / "plugins" / "y").mkdir(parents=True)
+        (work / "plugins" / "y" / "plugin.py").write_text(
+            "def new():\n    return 9\n", encoding="utf-8")
+        self._open(live)
+        text = self.mw.changes_view.toPlainText()
+        self.assertIn(self._status("ADDED", "plugins/y/plugin.py"), text)
+        self.assertIn("plugins/y/plugin.py — new file, +2 −0", text)
+        self.assertIn("+def new():", text)
+        self.assertIn("+    return 9", text)
+
+    def test_removed_file_shows_removed_lines(self):
+        app_root = Path(self.temp.name)
+        live, work = self._fake_tree(app_root)
+        (work / "forge" / "other.py").unlink()
+        self._open(live)
+        text = self.mw.changes_view.toPlainText()
+        self.assertIn(self._status("REMOVED", "forge/other.py"), text)
+        self.assertIn("forge/other.py — +0 −1", text)
+        self.assertIn("-OTHER = 1", text)
+
+    def test_oversized_file_shows_unavailable_note(self):
+        app_root = Path(self.temp.name)
+        live, work = self._fake_tree(app_root)
+        (work / "big.bin").write_bytes(b"x" * 2_000_001)
+        self._open(live)
+        text = self.mw.changes_view.toPlainText()
+        self.assertIn(self._status("ADDED", "big.bin"), text)
+        self.assertIn("Diff unavailable: the work copy's file is too "
+                      "large to diff (2 MB cap).", text)
+        self.assertNotIn("x" * 1000, text)  # the content never lands
+        self.assertNotIn("no changes", text.lower())
+
+    def test_unreadable_file_shows_unavailable_note(self):
+        app_root = Path(self.temp.name)
+        live, work = self._fake_tree(app_root)
+        (work / "plugins" / "x" / "plugin.py").write_text(
+            "def run():\n    return 2\n", encoding="utf-8")
+        self._open(live)
+        self.assertIn("-    return 1",
+                      self.mw.changes_view.toPlainText())
+        # The file reads fine at first; then the read fails — the
+        # view must say so honestly, not render an empty diff.
+        self.mw._read_diff_side = lambda path, side: (
+            None, "the work copy's file could not be read (simulated)")
+        self.mw.refresh_changes()
+        text = self.mw.changes_view.toPlainText()
+        self.assertIn(self._status("MODIFIED", "plugins/x/plugin.py"),
+                      text)
+        self.assertIn("Diff unavailable: the work copy's file could "
+                      "not be read (simulated).", text)
+        self.assertNotIn("-    return 1", text)
+        self.assertNotIn("no changes", text.lower())
+
+    def test_binary_file_shows_binary_note(self):
+        app_root = Path(self.temp.name)
+        live, work = self._fake_tree(app_root)
+        (work / "blob.bin").write_bytes(b"\x00\x01\x02binary-garbage")
+        self._open(live)
+        text = self.mw.changes_view.toPlainText()
+        self.assertIn(self._status("ADDED", "blob.bin"), text)
+        self.assertIn("Diff unavailable: the work copy's file is a "
+                      "binary file.", text)
+        self.assertNotIn("binary-garbage", text)
+
+    def test_line_budget_cuts_later_diffs_and_names_the_cut(self):
+        # The budget mechanism itself, with the budget patched small:
+        # the first file's diff renders, the rest keep their status
+        # lines only, and a marker names how many diffs were cut.
+        from unittest import mock
+        app_root = Path(self.temp.name)
+        live, work = self._fake_tree(app_root)
+        (work / "forge" / "other.py").write_text(
+            "OTHER = 2\n", encoding="utf-8")
+        (work / "forge" / "permissions.py").write_text(
+            "GUARD = 2\n", encoding="utf-8")
+        (work / "plugins" / "x" / "plugin.py").write_text(
+            "def run():\n    return 2\n", encoding="utf-8")
+        self._open(live)
+        with mock.patch.object(self._main.MaintenanceWindow,
+                               "_DIFF_LINE_BUDGET", 3):
+            self.mw.refresh_changes()
+        text = self.mw.changes_view.toPlainText()
+        # changed_files sorts by path: forge/other.py renders first.
+        self.assertIn("-OTHER = 1", text)
+        self.assertIn("+OTHER = 2", text)
+        self.assertIn(self._status("MODIFIED", "forge/other.py"), text)
+        self.assertIn(self._status("MODIFIED", "forge/permissions.py"),
+                      text)
+        self.assertIn(self._status("MODIFIED", "plugins/x/plugin.py"),
+                      text)
+        self.assertNotIn("-GUARD = 1", text)
+        self.assertNotIn("-    return 1", text)
+        self.assertIn("diffs for 2 more file(s) not shown", text)
+
+    def test_protected_change_still_requires_ack(self):
+        from unittest import mock
+        app_root = Path(self.temp.name)
+        live, work = self._fake_tree(app_root)
+        (work / "forge" / "permissions.py").write_text(
+            "GUARD = 2\n", encoding="utf-8")
+        self._open(live)
+        mw = self.mw
+        text = mw.changes_view.toPlainText()
+        self.assertIn("PROTECTED", text)
+        self.assertIn("-GUARD = 1", text)
+        self.assertIn("+GUARD = 2", text)
+        mw.last_test_ok = True
+        _StubMessageBox.warnings.clear()
+        applied = []
+        real_apply = self.win.apply_update
+        self.win.apply_update = lambda path: applied.append(path)
+        errors = []
+        try:
+            with mock.patch.object(self._main, "QMessageBox",
+                                   _StubMessageBox), \
+                    mock.patch.object(
+                        self._main, "show_error_dialog",
+                        lambda *a, **k: errors.append(a)):
+                built = mw.build_candidate()
+                self.assertIsNotNone(built, errors)
+                self.assertTrue(mw.protected_check.isEnabled())
+                self.assertFalse(mw.protected_check.isChecked())
+                mw.install_candidate()
+                self.assertEqual(applied, [])
+                self.assertTrue(any(
+                    "protected files" in t.lower()
+                    for _title, t in _StubMessageBox.warnings))
+                mw.protected_check.setChecked(True)
+                mw.install_candidate()
+                self.assertEqual(len(applied), 1)
+                self.assertEqual(applied[0], str(built))
+        finally:
+            self.win.apply_update = real_apply
+
+
+class C2DeckHonestCopyTests(unittest.TestCase):
+    """Combined-list C2 (S4 T1): the deck link's real reach is
+    stated in three places — the QR dialog, the deck panel, and
+    the menu tooltip — from one shared constant, so the surfaces
+    cannot drift apart."""
+
+    SENTENCES = (
+        "Anyone on your WiFi with this link can drive the Forge",
+        "This link changes every time the deck restarts",
+        "Works on your local network only.")
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_constant_holds_all_three_sentences(self):
+        from forge.main import DECK_HONEST_COPY
+        for sentence in self.SENTENCES:
+            self.assertIn(sentence, DECK_HONEST_COPY)
+
+    def test_qr_dialog_shows_the_copy(self):
+        from forge.main import DeckLinkDialog, DECK_HONEST_COPY
+        dlg = DeckLinkDialog(None)
+        try:
+            self.assertEqual(dlg.note_label.text(), DECK_HONEST_COPY)
+        finally:
+            dlg.close()
+
+    def test_deck_panel_label_shows_the_copy(self):
+        from forge.main import ForgeWindow, DECK_HONEST_COPY
+        win = ForgeWindow()
+        try:
+            self.assertEqual(win.deck_warning.text(), DECK_HONEST_COPY)
+        finally:
+            win.close()
+
+    def test_menu_tooltip_shows_the_copy(self):
+        from forge.main import ForgeWindow
+        win = ForgeWindow()
+        try:
+            tip = win.act_deck.toolTip()
+            for sentence in self.SENTENCES:
+                self.assertIn(sentence, tip)
+        finally:
+            win.close()
+
+
+class C4VaultHealthTests(unittest.TestCase):
+    """Combined-list C4 (S2 T3): the startup vault health check —
+    modes, missing files, and a per-entry decrypt check, with a
+    corrupt entry named. A fresh install is not a problem."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _app_dir(self):
+        import os
+        root = Path(tempfile.mkdtemp())
+        os.chmod(root, 0o700)
+        return root
+
+    def _healthy_dir(self, n=2):
+        import os
+        from forge.vault import Vault
+        root = self._app_dir()
+        vault = Vault(root)
+        for i in range(n):
+            vault.set(f"key_{i}", f"value-{i}-secret")
+        (root / "settings.json").write_text("{}")
+        (root / "conversations.sqlite3").write_bytes(b"")
+        # The vault files are born 0600; the two seed files need
+        # it set explicitly.
+        os.chmod(root / "settings.json", 0o600)
+        os.chmod(root / "conversations.sqlite3", 0o600)
+        return root
+
+    def test_healthy_vault_reports_its_count(self):
+        from forge.vault import health_check
+        result = health_check(self._healthy_dir(2))
+        self.assertTrue(result["healthy"])
+        self.assertEqual(result["line"], "Vault healthy — 2 secrets stored")
+        self.assertEqual(result["secrets"], 2)
+        self.assertEqual(result["problems"], [])
+
+    def test_wrong_mode_named(self):
+        import os
+        from forge.vault import health_check
+        root = self._healthy_dir()
+        os.chmod(root / "vault.json", 0o644)
+        result = health_check(root)
+        self.assertFalse(result["healthy"])
+        self.assertTrue(any("vault.json" in p and "0o644" in p
+                            for p in result["problems"]),
+                        result["problems"])
+
+    def test_corrupt_entry_named_by_name(self):
+        from forge.vault import health_check
+        root = self._healthy_dir(2)
+        data = json.loads((root / "vault.json").read_text())
+        blob = data["entries"]["key_1"]
+        # Flip the last base64 character to another valid one —
+        # the blob still decodes, but its integrity tag fails.
+        flipped = blob[:-1] + ("A" if blob[-1] != "A" else "B")
+        data["entries"]["key_1"] = flipped
+        (root / "vault.json").write_text(json.dumps(data))
+        result = health_check(root)
+        self.assertFalse(result["healthy"])
+        self.assertTrue(any("key_1" in p and "corrupt" in p
+                            for p in result["problems"]),
+                        result["problems"])
+        # The good entry still decrypts and counts.
+        self.assertEqual(result["secrets"], 1)
+
+    def test_fresh_install_is_not_a_problem(self):
+        from forge.vault import health_check
+        result = health_check(self._app_dir())
+        self.assertTrue(result["healthy"])
+        self.assertTrue(result["no_vault"])
+        self.assertEqual(result["line"], "No vault yet — nothing stored")
+        self.assertEqual(result["problems"], [])
+
+    def test_missing_settings_named_on_established_install(self):
+        from forge.vault import health_check
+        root = self._healthy_dir()
+        (root / "settings.json").unlink()
+        result = health_check(root)
+        self.assertFalse(result["healthy"])
+        self.assertTrue(any("settings.json" in p and "missing" in p
+                            for p in result["problems"]),
+                        result["problems"])
+
+    def test_missing_vault_key_named(self):
+        from forge.vault import health_check
+        root = self._healthy_dir()
+        (root / "vault.key").unlink()
+        result = health_check(root)
+        self.assertFalse(result["healthy"])
+        self.assertTrue(any("vault.key" in p and "missing" in p
+                            for p in result["problems"]),
+                        result["problems"])
+
+    def test_window_logs_one_line_and_privacy_shows_it(self):
+        from forge.main import ForgeWindow
+        win = ForgeWindow()
+        try:
+            # log() prefixes every line with a [HH:MM:SS] stamp,
+            # so match on the content, not the start.
+            lines = [line for line in win._log_lines
+                     if "Vault healthy" in line
+                     or "No vault yet" in line
+                     or "Vault health" in line]
+            # Exactly one health line, whatever this machine's
+            # vault state actually is.
+            self.assertEqual(len(lines), 1)
+            win.privacy_win.refresh()
+            self.assertEqual(
+                win.privacy_win.vault_health_label.text(),
+                win._vault_health_line)
+        finally:
+            win.close()
+
+
+class C8DeckFeedScrubTests(unittest.TestCase):
+    """Combined-list C8 (S4 T3): the live deck feed is scrubbed
+    with the same central scrub as the persisted path — a secret
+    in a message, a log line, or a pending approval description
+    never reaches the phone."""
+
+    FAKE_KEY = "sk-fake-test-key-12345"
+    FAKE_TOKEN = "ghp_faketoken123456789"
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+        from forge.main import ForgeWindow
+        cls.win = ForgeWindow()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.win.close()
+
+    def test_fake_key_in_message_and_log_never_reaches_snapshot(self):
+        win = self.win
+        old_messages = list(win.messages)
+        old_log = list(win._log_lines)
+        win.messages = [{"role": "user",
+                         "content": f"my groq_api_key: {self.FAKE_KEY} please"},
+                        {"role": "assistant", "content": "noted"}]
+        win._log_lines = [f"provider saw token={self.FAKE_TOKEN} today"]
+        win._toggle_deck()
+        try:
+            win._deck_sync()
+            snap = win.deck.snapshot()
+            blob = json.dumps(snap)
+            self.assertNotIn(self.FAKE_KEY, blob)
+            self.assertNotIn(self.FAKE_TOKEN, blob)
+            self.assertIn("[redacted]", snap["conversation"][0]["text"])
+            self.assertIn("[redacted]", snap["log"][0])
+        finally:
+            win._toggle_deck()
+            win.messages = old_messages
+            win._log_lines = old_log
+
+    def test_pending_description_scrubbed_before_the_phone_sees_it(self):
+        import forge.main as main_mod
+        _RecordingApprovalDialog.instances = []
+        _RecordingApprovalDialog.answer = False
+        real_dialog = main_mod.ApprovalDialog
+        main_mod.ApprovalDialog = _RecordingApprovalDialog
+        try:
+            self.win.request_approval(
+                "run_command", {"command": "echo hi"},
+                f"Run with groq_api_key: {self.FAKE_KEY} in the env?")
+            fake = _RecordingApprovalDialog.instances[0]
+            pending = fake.seen_pending
+            self.assertNotIn(self.FAKE_KEY, pending["description"])
+            self.assertIn("[redacted]", pending["description"])
+        finally:
+            main_mod.ApprovalDialog = real_dialog
+
+    def test_clean_text_reaches_the_phone_byte_identical(self):
+        win = self.win
+        old_messages = list(win.messages)
+        old_log = list(win._log_lines)
+        win.messages = [{"role": "user", "content": "hello, build me a thing"},
+                        {"role": "assistant", "content": "done, here it is"}]
+        win._log_lines = ["turn started", "turn finished"]
+        win._toggle_deck()
+        try:
+            win._deck_sync()
+            snap = win.deck.snapshot()
+            self.assertEqual(
+                [m["text"] for m in snap["conversation"]],
+                ["hello, build me a thing", "done, here it is"])
+            self.assertIn("turn started", snap["log"])
+            self.assertNotIn("[redacted]", json.dumps(snap))
+        finally:
+            win._toggle_deck()
+            win.messages = old_messages
+            win._log_lines = old_log
+
+
+class C9DeckAuthFailureTests(unittest.TestCase):
+    """Combined-list C9 (S4 T4): rejected deck auth attempts are
+    counted in memory per IP — five in a minute earns one log line
+    and a panel count. Detection only: no lockout, no disk."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _server(self):
+        from forge.deck import DeckServer
+        return DeckServer()
+
+    def test_fifth_failure_in_a_minute_fires_once(self):
+        server = self._server()
+        seen = []
+        server.auth_failures_noted.connect(lambda ip, n: seen.append((ip, n)))
+        for _ in range(4):
+            server._note_auth_failure("192.168.1.5")
+        self.assertEqual(seen, [])
+        server._note_auth_failure("192.168.1.5")
+        self.assertEqual(seen, [("192.168.1.5", 5)])
+        server._note_auth_failure("192.168.1.5")
+        self.assertEqual(seen, [("192.168.1.5", 5)])
+        self.assertEqual(server.auth_failure_total, 6)
+
+    def test_ips_count_separately(self):
+        server = self._server()
+        seen = []
+        server.auth_failures_noted.connect(lambda ip, n: seen.append((ip, n)))
+        for _ in range(5):
+            server._note_auth_failure("10.0.0.1")
+        for _ in range(4):
+            server._note_auth_failure("10.0.0.2")
+        self.assertEqual(seen, [("10.0.0.1", 5)])
+        server._note_auth_failure("10.0.0.2")
+        self.assertEqual(seen, [("10.0.0.1", 5), ("10.0.0.2", 5)])
+        self.assertEqual(server.auth_failure_total, 10)
+
+    def test_stale_failures_age_out_of_the_window(self):
+        import time as time_mod
+        server = self._server()
+        seen = []
+        server.auth_failures_noted.connect(lambda ip, n: seen.append((ip, n)))
+        old = time_mod.time() - 61.0
+        server._auth_failures["192.168.1.9"] = [old] * 4
+        server._auth_failures["10.9.9.9"] = [old] * 2
+        for _ in range(4):
+            server._note_auth_failure("192.168.1.9")
+        # The stale four do not count toward the threshold…
+        self.assertEqual(seen, [])
+        # …and the wholly-stale IP is pruned from the map.
+        self.assertNotIn("10.9.9.9", server._auth_failures)
+        server._note_auth_failure("192.168.1.9")
+        self.assertEqual(seen, [("192.168.1.9", 5)])
+
+    def test_live_server_counts_bad_token_requests(self):
+        import urllib.error
+        import urllib.request
+        from PySide6.QtCore import Qt
+        server = self._server()
+        seen = []
+        # DirectConnection: the handler thread invokes the slot
+        # immediately, so the test needs no event-loop pump.
+        server.auth_failures_noted.connect(
+            lambda ip, n: seen.append((ip, n)), Qt.DirectConnection)
+        server.start()
+        try:
+            for _ in range(5):
+                try:
+                    urllib.request.urlopen(
+                        f"http://127.0.0.1:{server.port}/state?k=wrong",
+                        timeout=10)
+                except urllib.error.HTTPError as exc:
+                    self.assertEqual(exc.code, 403)
+            self.assertEqual(seen, [("127.0.0.1", 5)])
+            self.assertEqual(server.auth_failure_total, 5)
+        finally:
+            server.stop()
+
+    def test_window_slot_logs_and_shows_the_count(self):
+        from forge.main import ForgeWindow
+        win = ForgeWindow()
+        try:
+            for _ in range(5):
+                win.deck._note_auth_failure("192.168.1.5")
+            lines = [line for line in win._log_lines
+                     if "rejected connection attempts" in line]
+            self.assertEqual(len(lines), 1)
+            self.assertIn("5 rejected connection attempts", lines[0])
+            self.assertIn("192.168.1.5", lines[0])
+            self.assertIn("5", win.deck_auth_label.text())
+            self.assertIn("192.168.1.5", win.deck_auth_label.text())
+        finally:
+            win.close()
+
+
+class C14HistoryScrubTests(unittest.TestCase):
+    """Combined-list C14 (S2 T2): the one-time history scrub —
+    pre-vault chats + logs re-scrubbed in place, with .pre-scrub
+    backups, counts only, and a transactional DB rewrite."""
+
+    FAKE_KEY = "sk-fake-history-key-999"
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _seed_db(self, root):
+        import sqlite3
+        db_path = root / "conversations.sqlite3"
+        db = sqlite3.connect(db_path)
+        db.execute("CREATE TABLE conversations (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                   "title TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                   "messages TEXT NOT NULL, model TEXT, project TEXT)")
+        # Raw inserts, bypassing ConversationStore.save — the
+        # whole point is history the live scrub never saw.
+        db.execute("INSERT INTO conversations(title, messages) VALUES(?, ?)",
+                   ("my groq_api_key: " + self.FAKE_KEY,
+                    json.dumps([{"role": "user",
+                                 "content": "the key is groq_api_key: "
+                                            + self.FAKE_KEY}])))
+        db.execute("INSERT INTO conversations(title, messages) VALUES(?, ?)",
+                   ("clean chat",
+                    json.dumps([{"role": "user", "content": "hello"}])))
+        db.commit()
+        db.close()
+        return db_path
+
+    def _seed_log(self, root):
+        log_dir = root / "logs"
+        log_dir.mkdir()
+        path = log_dir / "forge-20260101.jsonl"
+        path.write_text(
+            json.dumps({"kind": "prompt",
+                        "text": "groq_api_key: " + self.FAKE_KEY}) + "\n"
+            + json.dumps({"kind": "prompt", "text": "clean line"}) + "\n")
+        return log_dir, path
+
+    def test_seeded_secrets_redacted_with_backups(self):
+        import os
+        import sqlite3
+        from forge.storage import scrub_history
+        root = Path(tempfile.mkdtemp())
+        db_path = self._seed_db(root)
+        log_dir, log_path = self._seed_log(root)
+        result = scrub_history(db_path, log_dir)
+        self.assertEqual(result["conversations"], 1)
+        self.assertEqual(result["log_lines"], 1)
+        # Title + message content + log line: three redactions.
+        self.assertEqual(result["redactions"], 3)
+        self.assertEqual(len(result["files_changed"]), 2)
+        self.assertEqual(len(result["files_backed_up"]), 2)
+        self.assertEqual(result["errors"], [])
+        # The live files no longer hold the key…
+        db = sqlite3.connect(db_path)
+        rows = db.execute(
+            "SELECT title, messages FROM conversations").fetchall()
+        db.close()
+        blob = json.dumps(rows)
+        self.assertNotIn(self.FAKE_KEY, blob)
+        self.assertIn("[redacted]", blob)
+        self.assertNotIn(self.FAKE_KEY, log_path.read_text())
+        self.assertIn("[redacted]", log_path.read_text())
+        # …but the backups hold the originals, mode 0600.
+        for backup in result["files_backed_up"]:
+            self.assertTrue(backup.endswith(".pre-scrub"))
+            raw = Path(backup).read_bytes().decode(
+                "utf-8", errors="replace")
+            self.assertIn(self.FAKE_KEY, raw)
+            self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
+
+    def test_clean_history_left_byte_identical(self):
+        import sqlite3
+        from forge.storage import scrub_history
+        root = Path(tempfile.mkdtemp())
+        db_path = root / "conversations.sqlite3"
+        db = sqlite3.connect(db_path)
+        db.execute("CREATE TABLE conversations (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                   "title TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                   "messages TEXT NOT NULL, model TEXT, project TEXT)")
+        db.execute("INSERT INTO conversations(title, messages) VALUES(?, ?)",
+                   ("clean chat",
+                    json.dumps([{"role": "user", "content": "hello"}])))
+        db.commit()
+        db.close()
+        log_dir = root / "logs"
+        log_dir.mkdir()
+        log_path = log_dir / "forge-20260101.jsonl"
+        log_path.write_text(
+            json.dumps({"kind": "prompt", "text": "clean"}) + "\n")
+        db_before = db_path.read_bytes()
+        log_before = log_path.read_bytes()
+        result = scrub_history(db_path, log_dir)
+        self.assertEqual(result["redactions"], 0)
+        self.assertEqual(result["files_changed"], [])
+        self.assertEqual(result["files_backed_up"], [])
+        self.assertEqual(db_path.read_bytes(), db_before)
+        self.assertEqual(log_path.read_bytes(), log_before)
+        self.assertEqual(list(root.rglob("*.pre-scrub")), [])
+
+    def test_offer_fires_once(self):
+        from PySide6.QtWidgets import QMessageBox
+        from forge.main import ForgeWindow
+        win = ForgeWindow()
+        old_flag = win.settings.get("history_scrub_offered")
+        convo_id = None
+        try:
+            win.settings["history_scrub_offered"] = False
+            # Guarantee history exists so the offer shows.
+            convo_id = win.store.save(
+                None, [{"role": "user", "content": "offer-test"}])
+            calls = []
+
+            def _fake_question(*args, **kwargs):
+                calls.append(1)
+                return QMessageBox.No
+
+            real_question = QMessageBox.question
+            QMessageBox.question = staticmethod(_fake_question)
+            try:
+                self.assertTrue(win._maybe_offer_history_scrub())
+                self.assertFalse(win._maybe_offer_history_scrub())
+            finally:
+                QMessageBox.question = real_question
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(win.settings.get("history_scrub_offered"))
+        finally:
+            if convo_id is not None:
+                win.store.delete(convo_id)
+            if old_flag is None:
+                win.settings.pop("history_scrub_offered", None)
+            else:
+                win.settings["history_scrub_offered"] = old_flag
+            win.save_settings()
+            win.close()
+
+    def test_failed_rewrite_leaves_the_database_intact(self):
+        import sqlite3
+        from forge.storage import scrub_history
+        root = Path(tempfile.mkdtemp())
+        db_path = self._seed_db(root)
+        log_dir = root / "logs"
+        log_dir.mkdir()
+        # A trigger that aborts the UPDATE of the seeded row —
+        # the rewrite must roll back as a whole.
+        db = sqlite3.connect(db_path)
+        db.execute("CREATE TRIGGER no_update BEFORE UPDATE ON conversations "
+                   "WHEN NEW.id = 1 BEGIN "
+                   "SELECT RAISE(ABORT, 'boom'); END;")
+        db.commit()
+        before = db.execute(
+            "SELECT title, messages FROM conversations ORDER BY id"
+            ).fetchall()
+        db.close()
+        result = scrub_history(db_path, log_dir)
+        self.assertTrue(result["errors"])
+        db = sqlite3.connect(db_path)
+        after = db.execute(
+            "SELECT title, messages FROM conversations ORDER BY id"
+            ).fetchall()
+        db.close()
+        self.assertEqual(after, before)
+        self.assertEqual(result["conversations"], 0)
+        # The backup was made before the attempt — it holds the
+        # original.
+        self.assertEqual(len(result["files_backed_up"]), 1)
+
+    def test_missing_files_are_not_an_error(self):
+        from forge.storage import scrub_history
+        root = Path(tempfile.mkdtemp())
+        result = scrub_history(root / "conversations.sqlite3",
+                               root / "logs")
+        self.assertEqual(result["redactions"], 0)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["files_changed"], [])
+
+    def test_menu_item_exists(self):
+        from forge.main import ForgeWindow
+        win = ForgeWindow()
+        try:
+            self.assertIsNotNone(win.act_scrub_history)
+            self.assertIn("Scrub old history",
+                          win.act_scrub_history.text())
+            self.assertIn(".pre-scrub",
+                          win.act_scrub_history.toolTip())
+        finally:
+            win.close()
