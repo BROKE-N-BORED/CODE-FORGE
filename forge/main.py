@@ -103,6 +103,7 @@ from . import providers as providers_mod
 from . import modelfit as modelfit_mod
 from . import modes as modes_mod
 from . import modpdf as modpdf_mod
+from . import toolgroups as toolgroups_mod
 from . import self_maintenance as self_maint_mod
 from . import inbox as inbox_mod
 from . import testcadence as cadence_mod
@@ -112,10 +113,15 @@ from . import production as prod_mod
 from .providers import ProviderClient
 from . import vault as vault_mod
 from . import fileperms
+from . import scrub as scrub_mod
+from . import storage as storage_mod
 from .deck import DeckError, DeckServer, lan_ip, resolve_project
 from .eventlog import EventLog
 from .ollama_client import (OllamaClient, OllamaError, client_accepts_cancel,
-                            normalize_history, ollama_url_warning)
+                            local_engine_status, normalize_history,
+                            ollama_url_warning)
+from . import local_engine as local_engine_mod
+from . import model_download as download_mod
 from .plugins import (BUNDLED_PLUGIN_IDS, PluginContext,
                       load_connector_config, load_plugins,
                       plugin_fingerprint)
@@ -142,13 +148,22 @@ except OSError as exc:
 fileperms.ensure_private_dir(APP_DIR)
 DB_FILE = APP_DIR / "settings.json"
 ROOT_DIR = Path(__file__).resolve().parent.parent
+# Fyrn embed (2026-11-25): the vendored engine package lives at
+# <app folder>/engine/fyrn, and EMBED.md's wiring puts engine/
+# on sys.path at startup, before any backend use. forge's own
+# local_engine module keeps the same path for its lazy imports;
+# this is the app-level half of the wiring, done at import so
+# every entry point (the window, the deck, the tests) sees it.
+_ENGINE_DIR = ROOT_DIR / "engine"
+if _ENGINE_DIR.is_dir() and str(_ENGINE_DIR) not in sys.path:
+    sys.path.insert(0, str(_ENGINE_DIR))
 SKILLS_DIR = ROOT_DIR / "skills"
 TEMPLATES_DIR = ROOT_DIR / "templates"
 PLUGINS_DIR = ROOT_DIR / "plugins"
 COMMANDS_DIR = ROOT_DIR / "commands"
 # The one version the app presents as current — the window title and
 # the event log's app_start stamp both read it from here.
-APP_VERSION = "2.7"
+APP_VERSION = "2.8"
 
 # Owner's donation link (2026-11-10): Code Forge is free; the
 # welcome screen's donate button and QR both point here — the
@@ -991,15 +1006,15 @@ def short_model(tag: str) -> str:
 
 def models_readout(snap):
     """The header MODELS readout from one gauge snapshot:
-    (text, tooltip). Text is "—" while Ollama isn't answering,
-    "none loaded" when RAM holds no local model, else
-    "N · X.X GB" (just "N loaded" if no size was reported).
-    The tooltip names every resident model with its weight in
-    the B20 log line's format — name (X.X GB). Only Ollama
-    residency is read, so provider models can never appear:
-    they don't live in this PC's RAM."""
+    (text, tooltip). Text is "—" while the local engine isn't
+    answering, "none loaded" when RAM holds no local model,
+    else "N · X.X GB" (just "N loaded" if no size was
+    reported). The tooltip names every resident model with
+    its weight in the B20 log line's format — name (X.X GB).
+    Only local residency is read, so provider models can
+    never appear: they don't live in this PC's RAM."""
     if not snap.get("ollama_running"):
-        return "-", "Ollama isn't answering. This readout recovers on its own."
+        return "-", "The local engine isn't answering. This readout recovers on its own."
     loaded = snap.get("ollama_loaded") or []
     if not loaded:
         return "none loaded", "No local models are loaded in RAM right now."
@@ -2016,7 +2031,7 @@ class CustomizeDialog(QDialog):
                  fingerprint_changed_plugins=None,
                  broken_skills=None,
                  modules_app_dir=None, modules_bundled_dir=None,
-                 modules_sources=None):
+                 modules_sources=None, modules_project_root=None):
         super().__init__(parent)
         self.setWindowTitle("Customize · skills · plugins · connectors")
         self.setMinimumWidth(600)
@@ -2429,6 +2444,14 @@ class CustomizeDialog(QDialog):
             Path(modules_bundled_dir) if modules_bundled_dir
             else ROOT_DIR / "bundled_modules")
         self._modpdf_sources = modules_sources
+        # Branch 2: the open project's own module store, shown as
+        # its own group on this tab when a project is open.
+        self._modpdf_project_root = (
+            Path(modules_project_root) if modules_project_root
+            else None)
+        self._modpdf_project_area = (
+            modpdf_mod.project_area(self._modpdf_project_root)
+            if self._modpdf_project_root else None)
         mod_page = QWidget(); mod_lay = QVBoxLayout(mod_page)
         mod_intro = QLabel(
             "Knowledge modules are PDF files kept on disk. At the "
@@ -2449,6 +2472,29 @@ class CustomizeDialog(QDialog):
         self._module_rows = QVBoxLayout(mod_rows_host)
         mod_scroll.setWidget(mod_rows_host)
         mod_lay.addWidget(mod_scroll, 1)
+        # Branch 2: the open project's own modules, in their own
+        # group. They live in the project's folder and load only
+        # while that project is open. The group hides itself when
+        # no project is open.
+        self._project_group = QWidget()
+        proj_lay = QVBoxLayout(self._project_group)
+        proj_lay.setContentsMargins(0, 8, 0, 0)
+        self._project_group_title = QLabel("")
+        proj_lay.addWidget(self._project_group_title)
+        proj_caption = QLabel(
+            "These modules live in the project's own folder and "
+            "load only while this project is open. They are made "
+            "from the project's documents, its instructions and "
+            "its source files, and they refresh when those change.")
+        proj_caption.setWordWrap(True)
+        proj_lay.addWidget(proj_caption)
+        proj_scroll = QScrollArea()
+        proj_scroll.setWidgetResizable(True)
+        proj_rows_host = QWidget()
+        self._project_module_rows = QVBoxLayout(proj_rows_host)
+        proj_scroll.setWidget(proj_rows_host)
+        proj_lay.addWidget(proj_scroll, 1)
+        mod_lay.addWidget(self._project_group, 1)
         mod_add_row = QHBoxLayout()
         mod_add_btn = QPushButton("Add PDF…")
         mod_add_btn.clicked.connect(self._add_module_pdf)
@@ -2460,6 +2506,7 @@ class CustomizeDialog(QDialog):
         mod_lay.addWidget(self._module_status)
         tabs.addTab(mod_page, "Modules")
         self._refresh_module_rows()
+        self._refresh_project_module_rows()
         lay_root = QVBoxLayout(self)
         lay_root.addWidget(tabs)
         # Note 22: housing for project-local skills/plugins. Moving files
@@ -3053,6 +3100,81 @@ class CustomizeDialog(QDialog):
             self._module_status.setText(
                 f"The change could not be saved: {exc}")
 
+    def _refresh_project_module_rows(self):
+        """Branch 2: the open project's modules group. The rows
+        mirror the global ones (a checkbox per module, its size
+        when loaded), but the toggles write the PROJECT manifest
+        in the project's own folder. Project modules are made
+        from the project's files, so there is no add or remove
+        here: editing the project's documents is how they change."""
+        if self._modpdf_project_root is None:
+            self._project_group.setVisible(False)
+            return
+        self._project_group.setVisible(True)
+        self._project_group_title.setText(
+            "Project modules: "
+            + (self._modpdf_project_root.name or "this project"))
+        while self._project_module_rows.count():
+            item = self._project_module_rows.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        entries = []
+        try:
+            modpdf_mod.refresh_project_modules(
+                self._modpdf_project_root)
+            entries, _problems = modpdf_mod.load_manifest(
+                self._modpdf_project_area)
+        except Exception:
+            entries = []
+        if not entries:
+            empty = QLabel(
+                "No project modules yet. They appear when the "
+                "project has a plan, its own instructions, or "
+                "source files.")
+            empty.setWordWrap(True)
+            self._project_module_rows.addWidget(empty)
+            self._project_module_rows.addStretch(1)
+            return
+        for entry in entries:
+            row_widget = QWidget()
+            row = QVBoxLayout(row_widget)
+            top = QHBoxLayout()
+            box = QCheckBox(entry.get("title")
+                            or entry.get("id", ""))
+            box.setChecked(bool(entry.get("enabled", True)))
+            box.toggled.connect(
+                lambda on, eid=entry["id"]:
+                self._toggle_project_module(eid, on))
+            top.addWidget(box, 1)
+            row.addLayout(top)
+            bits = []
+            if entry.get("about"):
+                bits.append(str(entry["about"]))
+            try:
+                tokens = modpdf_mod.module_tokens(
+                    self._modpdf_project_area, entry)
+            except Exception:
+                tokens = 0
+            if tokens:
+                bits.append(f"about {tokens:,} tokens when loaded")
+            bits.append("From this project")
+            meta = QLabel(" · ".join(bits))
+            meta.setWordWrap(True)
+            row.addWidget(meta)
+            self._project_module_rows.addWidget(row_widget)
+        self._project_module_rows.addStretch(1)
+
+    def _toggle_project_module(self, entry_id, on):
+        try:
+            modpdf_mod.set_enabled(
+                self._modpdf_project_area, entry_id, bool(on))
+            self._module_status.setText(
+                "Saved. The change applies from the next turn.")
+        except Exception as exc:
+            self._module_status.setText(
+                f"The change could not be saved: {exc}")
+
     def _remove_module(self, entry_id, title):
         box = QMessageBox(self)
         box.setWindowTitle("Remove module")
@@ -3424,8 +3546,8 @@ class SettingsDialog(QDialog):
             return max(lo, min(hi, value))
 
         self.url = QLineEdit(_text("ollama_url", "http://127.0.0.1:11434"))
-        form.addRow("Ollama URL", self.url)
-        form.addRow("", caption("Where the local model server lives. Default is this PC."))
+        form.addRow("Fyrn bridge URL", self.url)
+        form.addRow("", caption("Only used when Fyrn runs beside Code Forge on this PC with its bridge on. Forge's built-in engine handles everything else. Default is this PC."))
         form = form_prompt
         self.prompt = QTextEdit()
         self.prompt.setPlainText(_text("system_prompt", SYSTEM_PROMPT))
@@ -3456,8 +3578,8 @@ class SettingsDialog(QDialog):
             threads = 0
         self.num_thread.setValue(max(0, min(16, threads)))
         form.addRow("CPU threads (0 = auto)", self.num_thread)
-        form.addRow("", caption("How many CPU threads Ollama may use for one generation. 0 lets Ollama "
-                                "decide. On this 2-core / 4-thread PC, try 2 and 4 on the same prompt "
+        form.addRow("", caption("How many CPU threads the local engine may use for one generation. 0 lets the "
+                                "engine decide. On this 2-core / 4-thread PC, try 2 and 4 on the same prompt "
                                 "and compare the tok/s in the generation records to see which wins."))
         self.min_p = QDoubleSpinBox()
         self.min_p.setRange(-0.01, 1.0); self.min_p.setSingleStep(.01)
@@ -3478,7 +3600,7 @@ class SettingsDialog(QDialog):
         else:
             self.min_p.setValue(max(0.0, min(1.0, saved_min_p)))
         form.addRow("Token probability floor (min_p)", self.min_p)
-        form.addRow("", caption("Ollama cuts candidate tokens whose probability falls below this "
+        form.addRow("", caption("The local engine cuts candidate tokens whose probability falls below this "
                                 "fraction of the top token's before sampling. Most models are fine "
                                 "left Not set (their own default). MiniCPM5: set 0 to stop runaway "
                                 "repetition. Local models only. The cloud providers take no min_p."))
@@ -3579,9 +3701,10 @@ class SettingsDialog(QDialog):
             _limit_value("max_parallel_turns", 1, 1, 4))
         form.addRow("Parallel turns", self.max_parallel_turns)
         form.addRow("", caption("How many main turns may run at once, across conversations. "
-                                "Parallel turns share the one Ollama: two turns on the same "
-                                "model share its resident copy, different models each take "
-                                "their RAM. On a small PC they will be slower. Plan turns "
+                                "Parallel turns share the one local engine: two turns on the same "
+                                "model share its resident copy, and the engine holds one model "
+                                "at a time, so a different model waits its turn. On a small PC "
+                                "they will be slower. Plan turns "
                                 "always run alone. Mission Control (View menu) shows every "
                                 "running turn and the gates waiting on you."))
         # Item C9: the per-conversation SOFT token budget. The Turn
@@ -4177,12 +4300,12 @@ class CopyTreeThread(QThread):
 
 
 class ModelsThread(QThread):
-    """Audit B16: the Ollama /api/tags fetch behind refresh_models,
-    off the UI thread — a dead or slow Ollama (the fetch carries an
-    8 s timeout) must not delay the window's first paint or hitch a
-    manual refresh. Emits done(models) / failed(message); the window
-    applies either outcome through the same two methods the
-    synchronous refresh_models uses, so the combo ends up identical."""
+    """Audit B16: the model-list fetch behind refresh_models,
+    off the UI thread — a slow local engine answer must not delay
+    the window's first paint or hitch a manual refresh. Emits
+    done(models) / failed(message); the window applies either
+    outcome through the same two methods the synchronous
+    refresh_models uses, so the combo ends up identical."""
 
     done = Signal(object)
     failed = Signal(str)
@@ -4200,11 +4323,11 @@ class ModelsThread(QThread):
 
 class StartupUnloadThread(QThread):
     """Clean slate (2026-11-15): Forge opens with no local model
-    in RAM. Ollama holds models from earlier sessions until their
-    keep_alive expires, so startup unloads every resident one on
-    this thread (ps() then the unload idiom per model) and
-    reports the names it freed. Silent by shape: Ollama down, or
-    nothing resident, is an empty list, never an error, and the
+    in RAM. The local engine can hold a model from an earlier
+    session until its idle time expires, so startup unloads
+    every resident one on this thread (ps() then the unload per
+    model) and reports the names it freed. Silent by shape:
+    nothing resident is an empty list, never an error, and the
     window's first paint never waits on it. Provider models are
     cloud, so there is never anything local of theirs to unload."""
 
@@ -4226,6 +4349,51 @@ class StartupUnloadThread(QThread):
             self.done.emit(unloaded)
         except Exception:
             self.done.emit([])
+
+
+class ModelDownloadThread(QThread):
+    """Fyrn embed: one curated model download, off the UI
+    thread — a multi-hundred-megabyte file on this PC's
+    connection must never hitch the bench. Runs
+    forge/model_download's resumable downloader: progress
+    (bytes done, total) as bytes land, then exactly one of
+    done(paths) / failed(plain reason) / cancelled().
+    Cancelling keeps the partial file; the next download of
+    the same tag resumes from it."""
+
+    progress = Signal(int, object)
+    done = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, tag, models_dir):
+        super().__init__()
+        self.tag = tag
+        self.models_dir = models_dir
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def run(self):
+        try:
+            landed = download_mod.download_model(
+                self.tag, self.models_dir,
+                cancel_event=self._cancel,
+                progress_cb=lambda done, total: self.progress.emit(
+                    done, total))
+        except download_mod.DownloadCancelled:
+            self.cancelled.emit()
+            return
+        except download_mod.DownloadError as exc:
+            self.failed.emit(str(exc))
+            return
+        except Exception as exc:
+            self.failed.emit(
+                f"The download stopped ({exc}). Download again "
+                "and it picks up where it left off.")
+            return
+        self.done.emit(landed)
 
 
 class UpdateCheckThread(QThread):
@@ -5927,8 +6095,8 @@ class BenchDialog(QDialog):
         if not self.model_combo.count():
             self.run_btn.setEnabled(False)
             self.results.setPlainText(
-                "No installed models found. Is Ollama running? "
-                "Reopen the bench once the model list loads.")
+                "No installed models found. Reopen the bench "
+                "once the model list loads.")
 
     # ---------- run control ----------
     def _start(self):
@@ -12715,7 +12883,7 @@ class PrivacyWindow(QWidget):
 
         lay.addWidget(self._section_label("WHAT CAN LEAVE THIS PC"))
         self.local_line = QLabel(
-            "Local models (Ollama) run entirely on this PC. Chats "
+            "Local models run entirely on this PC. Chats "
             "using them never leave this machine.")
         self.local_line.setWordWrap(True)
         lay.addWidget(self.local_line)
@@ -12748,6 +12916,11 @@ class PrivacyWindow(QWidget):
         self.data_counts_label = QLabel("")
         self.data_counts_label.setWordWrap(True)
         lay.addWidget(self.data_counts_label)
+        # C4: the startup vault-health line — one line, beside the
+        # other facts about this PC's data.
+        self.vault_health_label = QLabel("")
+        self.vault_health_label.setWordWrap(True)
+        lay.addWidget(self.vault_health_label)
 
         rule = QFrame(); rule.setFrameShape(QFrame.HLine)
         lay.addWidget(rule)
@@ -12820,6 +12993,17 @@ class PrivacyWindow(QWidget):
         self.data_counts_label.setText(
             f"{count} conversation{'s' if count != 1 else ''} · "
             f"{human_size(app_dir_size(APP_DIR))} of data on this PC")
+        # C4: the startup vault-health line, or a fresh check when
+        # the window was built without one (standalone
+        # construction) — the check is a few stats plus one
+        # decrypt per stored secret, cheap enough to run on open.
+        health = getattr(self._owner, "_vault_health_line", "")
+        if not health:
+            try:
+                health = vault_mod.health_check(APP_DIR)["line"]
+            except Exception:
+                health = "Vault health not checked yet."
+        self.vault_health_label.setText(health)
 
     def _open_data_folder(self):
         from PySide6.QtCore import QUrl
@@ -12859,9 +13043,10 @@ class PrivacyWindow(QWidget):
             "this PC: conversations, settings, provider keys and "
             "config, model seats, plans, recipes, checkpoints, "
             "logs and bench results.\n\n"
-            "Your project files are never touched. Models live in "
-            "Ollama's own storage and are managed there, not "
-            "here.\n\n"
+            "Your project files are never touched, and neither "
+            "are model files: they live in Forge's models folder "
+            "and in Ollama's own storage, and are managed there, "
+            "not here.\n\n"
             "Type DELETE to confirm.")
         body.setWordWrap(True)
         lay.addWidget(body)
@@ -13133,17 +13318,17 @@ class ModelsWindow(QWidget):
     hides: whether it FITS this PC, and where it came from.
 
     Fit is forge/modelfit's pure math over the model's real size
-    (Ollama's own tags data), the context Forge would actually run
-    it at (the owner's num_ctx setting — the one context every
-    send carries), and this machine's total RAM, read once per
-    refresh. Local rows carry the badge + estimated need; the
-    provenance sub-line names the publisher (the tag's namespace,
-    or the Ollama library) and the digest's first 12 characters
-    when Ollama reported one. Cloud rows (Groq/Gemini/EXAONE entries in
-    the same merged list) carry NO badge and no size — fit is a
-    local concept, and a cloud model lives on the provider's
-    machines; this room says exactly that instead of inventing
-    numbers for them.
+    (the local engine's own model list), the context Forge would
+    actually run it at (the owner's num_ctx setting — the one
+    context every send carries), and this machine's total RAM,
+    read once per refresh. Local rows carry the badge +
+    estimated need; the provenance sub-line names the publisher
+    (the tag's namespace, or the model library) and the digest's
+    first 12 characters when the list carried one. Cloud rows
+    (Groq/Gemini/EXAONE entries in the same merged list) carry
+    NO badge and no size — fit is a local concept, and a cloud
+    model lives on the provider's machines; this room says
+    exactly that instead of inventing numbers for them.
 
     Read-only over ForgeWindow._models_data — the same merged
     tags list the model combo is built from, kept by
@@ -13153,18 +13338,20 @@ class ModelsWindow(QWidget):
     standard, Refresh in the overflow (it asks the owner for a
     fresh tags fetch; the apply path refreshes this room).
 
-    Scout phase 1 (owner's correction, 2026-11-09): the room's
-    PULL WITH OLLAMA section is how models arrive — pulling
-    means the terminal pulls: a Pull button (the owner's typed
-    tag, or one of the verified roster's curated rows) calls
-    ForgeWindow.pull_model_via_terminal, which opens the Run
-    window and starts "ollama pull <tag>" through the run
-    surface's own machinery. There is deliberately no HTTP
-    pull client: Ollama's own terminal output streams into a
-    run block and the Run window's Stop stops the pull.
-    Curated rows carry a fit badge only where the governor's
-    roster table already knows the model's size in code — a
-    typed tag is never pre-badged with an invented size."""
+    Fyrn embed (2026-11-25): the room's GET MODELS section is
+    how models arrive — Forge's own resumable downloader
+    (forge/model_download) fetches a curated roster model's
+    verified source file straight into Forge's models folder,
+    where the built-in engine finds it. There is no Ollama
+    pull any more, and no arbitrary-tag download: a roster
+    tag downloads only when a live-verified source mapping
+    exists for it, and otherwise its row says so in plain
+    words. A download's progress shows on the section's note
+    line, its Stop is the row's own button while it runs,
+    and a stopped download resumes from its partial file
+    next time. Curated rows carry a fit badge only where the
+    governor's roster table already knows the model's size
+    in code — a size is never invented."""
 
     # Badge colors: Fits is quiet (muted), Tight is the amber the
     # palette already speaks in, Too large is the app's
@@ -13205,17 +13392,19 @@ class ModelsWindow(QWidget):
         lay.addWidget(self.machine_line)
 
         # The manual residency reset (owner's tuning list,
-        # 2026-11-11): unload every model Ollama holds in RAM,
-        # right now — the hand brake beside the Light Machine
-        # profile's automatic rules, working whether that profile
-        # is on or off. The receipt shows here and in the log.
+        # 2026-11-11): unload every model the local engine
+        # holds in RAM, right now — the hand brake beside the
+        # Light Machine profile's automatic rules, working
+        # whether that profile is on or off. The receipt shows
+        # here and in the log.
         unload_row = QHBoxLayout(); unload_row.setSpacing(6)
         self.unload_all_btn = QPushButton("Unload all models")
         self.unload_all_btn.setToolTip(
-            "Unload every model Ollama currently holds in RAM: "
-            "frees the memory immediately. Works whether the "
-            "Light Machine profile is on or off. Cloud models "
-            "are not Ollama models and are never touched.")
+            "Unload every model the local engine currently "
+            "holds in RAM: frees the memory immediately. Works "
+            "whether the Light Machine profile is on or off. "
+            "Cloud models never live in this RAM and are never "
+            "touched.")
         self.unload_all_btn.clicked.connect(
             self._unload_all_from_owner)
         unload_row.addWidget(self.unload_all_btn)
@@ -13231,10 +13420,9 @@ class ModelsWindow(QWidget):
         self.local_list = QListWidget()
         lay.addWidget(self.local_list, 1)
         self.local_empty = QLabel(
-            "No local models in the list yet. Forge reads it from "
-            "Ollama. If Ollama is still starting, reopen this "
-            "window in a moment; models pulled with Ollama appear "
-            "here once Forge refreshes.")
+            "No local models yet. Download one below, or put a "
+            "GGUF model file in Forge's models folder: "
+            + str(local_engine_mod.default_models_dir()))
         self.local_empty.setObjectName("muted")
         self.local_empty.setWordWrap(True)
         lay.addWidget(self.local_empty)
@@ -13244,31 +13432,18 @@ class ModelsWindow(QWidget):
         self.cloud_list = QListWidget()
         lay.addWidget(self.cloud_list)
 
-        lay.addWidget(self._section_label("PULL WITH OLLAMA"))
+        lay.addWidget(self._section_label("GET MODELS"))
         pull_blurb = QLabel(
-            "Pulling runs in the Run window: Forge starts "
-            "“ollama pull <tag>” there, Ollama's own output "
-            "streams into a run block, and the Run window's "
-            "Stop button stops the pull.")
+            "Downloads land in Forge's own models folder and "
+            "the built-in engine picks them up from there. A "
+            "download can be stopped and started again, and it "
+            "picks up where it left off. Only the verified "
+            "roster below downloads; a model already on this "
+            "PC, in Forge's folder or in an Ollama install's "
+            "own store, is listed above and needs no download.")
         pull_blurb.setObjectName("muted")
         pull_blurb.setWordWrap(True)
         lay.addWidget(pull_blurb)
-        pull_row = QHBoxLayout(); pull_row.setSpacing(6)
-        self.pull_tag_edit = QLineEdit()
-        self.pull_tag_edit.setObjectName("pull_tag_edit")
-        self.pull_tag_edit.setPlaceholderText(
-            "any Ollama tag: e.g. qwen3:4b or user/model:tag")
-        self.pull_tag_edit.returnPressed.connect(
-            self._pull_from_field)
-        pull_row.addWidget(self.pull_tag_edit, 1)
-        self.pull_btn = QPushButton("Pull")
-        self.pull_btn.setObjectName("primary")
-        self.pull_btn.setToolTip(
-            "Start “ollama pull” for the typed tag in the Run "
-            "window")
-        self.pull_btn.clicked.connect(self._pull_from_field)
-        pull_row.addWidget(self.pull_btn)
-        lay.addLayout(pull_row)
         self.pull_note = QLabel("")
         self.pull_note.setObjectName("muted")
         self.pull_note.setWordWrap(True)
@@ -13367,14 +13542,20 @@ class ModelsWindow(QWidget):
         self.cloud_list.setVisible(bool(cloud_entries))
         if cloud_entries:
             self.cloud_list.setMaximumHeight(cloud_height + 4)
-        # Scout phase 1: the curated pull rows — the owner's
-        # verified roster (forge/seats BASE_ROSTER), rebuilt with
-        # the same figures as everything else in this room.
+        # Fyrn embed: the curated download rows — the verified
+        # roster (forge/seats BASE_ROSTER), rebuilt with the
+        # same figures as everything else in this room. A row
+        # knows whether its model is already on this PC (from
+        # the local list above) and whether a download is
+        # running right now (the owner's thread state).
+        installed = {str(e.get("name") or "")
+                     for e in local_entries}
         self._pull_rows = []
         self.pull_list.clear()
         pull_height = 0
         for tag in seats_mod.BASE_ROSTER:
-            row = self._pull_row(tag, num_ctx, total_ram)
+            row = self._download_row(tag, num_ctx, total_ram,
+                                     installed)
             self._pull_rows.append(row)
             item = QListWidgetItem()
             widget = row["widget"]
@@ -13502,15 +13683,19 @@ class ModelsWindow(QWidget):
         lay.addWidget(note)
         return widget
 
-    # ---------- scout phase 1: terminal pull rows ----------
+    # ---------- Fyrn embed: curated download rows ----------
 
-    def _pull_row(self, tag, num_ctx, total_ram):
-        """One curated pull row: the roster tag, its size and
-        fit badge when the governor's roster table already
-        knows the size in code, the governor's own note for the
-        model, and a Pull button. (Unlike the read-only local /
-        cloud rows this widget takes mouse events — the button
-        has to click.)"""
+    def _download_row(self, tag, num_ctx, total_ram, installed):
+        """One curated download row: the roster tag, its size
+        and fit badge when the governor's roster table already
+        knows the size in code, the governor's own note for
+        the model, and the row's state: On this PC when the
+        model is already here, a Download button when a
+        verified source mapping exists, a Stop button while
+        this tag is the one downloading, and a plain
+        not-available line when no verified mapping exists
+        yet. (Unlike the read-only local / cloud rows this
+        widget takes mouse events — the button has to click.)"""
         info = {}
         for entry in governor.MODELS.values():
             if entry.get("ollama") == tag:
@@ -13522,6 +13707,9 @@ class ModelsWindow(QWidget):
         # installed row for the same model.
         size_bytes = int(round(float(info.get("gb") or 0)
                                * 10 ** 9))
+        mapping = download_mod.mapping_for(tag)
+        if mapping is not None and mapping.get("size"):
+            size_bytes = int(mapping["size"])
         widget = QWidget()
         lay = QVBoxLayout(widget)
         lay.setContentsMargins(2, 3, 2, 3); lay.setSpacing(1)
@@ -13552,13 +13740,44 @@ class ModelsWindow(QWidget):
                 badge.setStyleSheet(
                     f"color:{self._BADGE_COLORS[klass]};")
                 top.addWidget(badge)
-        pull_btn = QPushButton("Pull")
-        pull_btn.setObjectName("pull_btn")
-        pull_btn.setToolTip(
-            f"Start “ollama pull {tag}” in the Run window")
-        pull_btn.clicked.connect(
-            lambda _checked=False, t=tag: self._pull_tag(t))
-        top.addWidget(pull_btn)
+        owner = self._owner
+        running_tag = getattr(owner, "_download_tag", None) \
+            if owner is not None else None
+        state = "available"
+        if tag in installed:
+            state = "installed"
+            state_label = QLabel("On this PC")
+            state_label.setObjectName("download_state")
+            state_label.setStyleSheet(
+                f"color:{TOKENS['text_muted']};")
+            top.addWidget(state_label)
+        elif running_tag == tag:
+            state = "downloading"
+            stop_btn = QPushButton("Stop")
+            stop_btn.setObjectName("download_btn")
+            stop_btn.setToolTip(
+                f"Stop downloading {tag}. What has arrived "
+                "stays, and downloading again picks up where "
+                "it left off")
+            stop_btn.clicked.connect(
+                lambda _checked=False: self._stop_download())
+            top.addWidget(stop_btn)
+        elif mapping is None:
+            state = "unavailable"
+            state_label = QLabel("Not available for download yet")
+            state_label.setObjectName("download_state")
+            state_label.setStyleSheet(
+                f"color:{TOKENS['text_muted']};")
+            top.addWidget(state_label)
+        else:
+            download_btn = QPushButton("Download")
+            download_btn.setObjectName("download_btn")
+            download_btn.setToolTip(
+                f"Download {tag} into Forge's models folder")
+            download_btn.setEnabled(running_tag is None)
+            download_btn.clicked.connect(
+                lambda _checked=False, t=tag: self._download_tag(t))
+            top.addWidget(download_btn)
         lay.addLayout(top)
         note_text = str(info.get("note") or "")
         if note_text:
@@ -13567,28 +13786,35 @@ class ModelsWindow(QWidget):
             note.setStyleSheet(
                 f"color:{TOKENS['text_muted']};")
             lay.addWidget(note)
-        return {"tag": tag, "klass": klass,
+        return {"tag": tag, "klass": klass, "state": state,
                 "badge_text": badge_text, "widget": widget}
 
-    def _pull_tag(self, tag):
-        """Hand the tag to the owner's terminal-pull entry —
-        the single routing every Pull affordance in this room
-        takes (tests monkeypatch that entry, never ollama)."""
+    def _download_tag(self, tag):
+        """Hand the tag to the owner's download entry — the
+        single routing every Download affordance in this room
+        takes (tests monkeypatch that entry, never the
+        downloader)."""
         owner = self._owner
-        fn = getattr(owner, "pull_model_via_terminal", None) \
+        fn = getattr(owner, "download_model", None) \
             if owner is not None else None
         if callable(fn):
             fn(tag)
 
-    def _pull_from_field(self):
-        self._pull_tag(self.pull_tag_edit.text())
+    def _stop_download(self):
+        owner = self._owner
+        fn = getattr(owner, "cancel_model_download", None) \
+            if owner is not None else None
+        if callable(fn):
+            fn()
 
     def show_pull_note(self, text):
-        """The pull section's own status line: the terminal-pull
-        entry reports a refused tag (or a busy run surface)
-        here, and a stopped or failed pull reports its next
-        step here (F15) — in plain words, next to the field it
-        came from."""
+        """The download section's own status line: the
+        download entry reports progress here while a file
+        lands, and a stopped or failed download reports its
+        next step here (F15's rule, carried over from the
+        pull it replaces) — in plain words, beside the rows
+        it came from. The name predates the embed; the
+        window's other callers still use it."""
         self.pull_note.setText(str(text or ""))
 
 
@@ -14174,6 +14400,90 @@ class MaintenanceWindow(QWidget):
         bar = self.transcript.verticalScrollBar()
         bar.setValue(bar.maximum())
 
+    # Combined-list C17 (2026-11-13): the changes view renders a
+    # per-file diff under each STATUS line, so the owner reviews
+    # CONTENT before installing — but a candidate can touch hundreds
+    # of files, and an unbounded render would freeze the window.
+    # 3,000 rendered diff lines is the budget: past it, remaining
+    # files keep their status line and a marker names how many diffs
+    # were cut. Each file's diff is itself capped at 400 lines by
+    # diffview, with its own explicit truncation marker.
+    _DIFF_LINE_BUDGET = 3000
+
+    def _read_diff_side(self, path: Path, side: str):
+        """One side of a per-file diff: (text, unavailable_reason).
+
+        Returns (text, None) when the file reads as text, or
+        (None, reason) when it cannot be diffed — missing, not a
+        regular file, over diffview's 2 MB ceiling, unreadable, or
+        binary (a NUL byte). `side` names the file in the reason
+        ("the live file" / "the work copy's file"). The caller
+        renders the reason in the view rather than an empty diff, so
+        a file whose diff cannot be built never reads as "no
+        changes". The stat is the existence check (not exists(), which
+        returns False on a permission error too — an unreadable file
+        must read as unreadable, not missing)."""
+        try:
+            size = path.stat().st_size
+        except FileNotFoundError:
+            return None, f"{side} is missing"
+        except OSError as exc:
+            return None, f"{side} could not be read ({exc})"
+        if not path.is_file():
+            return None, f"{side} is not a regular file"
+        if size > diff_mod.MAX_CURRENT_BYTES:
+            return None, f"{side} is too large to diff (2 MB cap)"
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            return None, f"{side} could not be read ({exc})"
+        if b"\x00" in raw:
+            return None, f"{side} is a binary file"
+        return raw.decode("utf-8", "replace"), None
+
+    def _change_diff_section(self, change: dict, work: Path) -> str:
+        """The diff block under one STATUS line in the changes view
+        (combined-list C17). Uses diffview.build_diff — the same
+        renderer the approval dialog shows — so what the owner
+        reviews here is the same diff the gate would show. A file
+        whose diff cannot be built renders an honest note, never an
+        empty diff."""
+        rel = change["path"]
+        status = change["status"]
+        live_path = ROOT_DIR / rel
+        work_path = work / rel
+        if status == "added":
+            new_text, new_reason = self._read_diff_side(
+                work_path, "the work copy's file")
+            if new_text is None:
+                return f"  Diff unavailable: {new_reason}."
+            return diff_mod.build_diff(rel, None, new_text,
+                                       is_new=True).full_text()
+        if status == "removed":
+            old_text, old_reason = self._read_diff_side(
+                live_path, "the live file")
+            if old_text is None:
+                return (f"  Diff unavailable: {old_reason}, so what "
+                        "was removed cannot be shown.")
+            return diff_mod.build_diff(rel, old_text, "").full_text()
+        # Modified: the new side must read, or there is no diff to
+        # show. An unreadable OLD side still yields a diff — the new
+        # content as all-new under diffview's established
+        # UNAVAILABLE_NOTE, with the reason appended, exactly as the
+        # approval gate shows an unreadable current file.
+        old_text, old_reason = self._read_diff_side(
+            live_path, "the live file")
+        new_text, new_reason = self._read_diff_side(
+            work_path, "the work copy's file")
+        if new_text is None:
+            return f"  Diff unavailable: {new_reason}."
+        if old_text is None:
+            return diff_mod.build_diff(
+                rel, None, new_text,
+                note=f"{diff_mod.UNAVAILABLE_NOTE} ({old_reason}.)"
+            ).full_text()
+        return diff_mod.build_diff(rel, old_text, new_text).full_text()
+
     def refresh_changes(self):
         work = self.worktree_path()
         if not work.is_dir():
@@ -14199,13 +14509,26 @@ class MaintenanceWindow(QWidget):
             return
         protected = {c["path"] for c in
                      self_maint_mod.protected_changes(self._changes)}
-        lines = []
+        blocks = []
+        rendered = 0
+        diffs_cut = 0
         for change in self._changes:
             line = f"{change['status'].upper():9s} {change['path']}"
             if change["path"] in protected:
                 line += "   ⚠ PROTECTED · separate acknowledgement required"
-            lines.append(line)
-        self.changes_view.setPlainText("\n".join(lines))
+            if rendered >= self._DIFF_LINE_BUDGET:
+                diffs_cut += 1
+                blocks.append(line)
+                continue
+            section = self._change_diff_section(change, work)
+            rendered += section.count("\n") + 1
+            blocks.append(line + "\n" + section)
+        text = "\n\n".join(blocks)
+        if diffs_cut:
+            text += (f"\n\n… diffs for {diffs_cut} more file(s) not "
+                     "shown. Too many changes to render here; open "
+                     "the work copy to review them.")
+        self.changes_view.setPlainText(text)
 
     # ---------- chat ----------
 
@@ -14383,6 +14706,19 @@ class MaintenanceWindow(QWidget):
         event.accept()
 
 
+#: Combined-list C2 (2026-11-13, S4 T1): the honest deck copy —
+#: the same three sentences in the QR dialog, the deck panel, and
+#: the menu tooltip, so the owner is never left believing the deck
+#: link is private, permanent, or internet-wide. One constant, so
+#: the three surfaces cannot drift apart.
+DECK_HONEST_COPY = (
+    "Anyone on your WiFi with this link can drive the Forge. "
+    "approve, send prompts, stop turns. "
+    "This link changes every time the deck restarts. A bookmark "
+    "or saved QR stops working. "
+    "Works on your local network only.")
+
+
 class DeckLinkDialog(QDialog):
     """The deck link as a scannable QR (owner request, 2026-11-08):
     a pop-up, not a panel fixture — it opens when the deck starts,
@@ -14401,6 +14737,12 @@ class DeckLinkDialog(QDialog):
         self.url_label = QLabel(""); self.url_label.setWordWrap(True)
         self.url_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lay.addWidget(self.url_label)
+        # C2: the honest copy — the link's real reach, in the
+        # window the owner reads while scanning.
+        self.note_label = QLabel(DECK_HONEST_COPY)
+        self.note_label.setWordWrap(True)
+        self.note_label.setObjectName("muted")
+        lay.addWidget(self.note_label)
         close_btn = QPushButton("Close"); close_btn.clicked.connect(self.accept)
         lay.addWidget(close_btn)
 
@@ -15046,8 +15388,8 @@ class MissionControlWindow(QWidget):
             "Every turn the Forge is running, across conversations. "
             "Approvals surface one gate at a time, labelled with the "
             "conversation that asked. On the desktop and the phone "
-            "deck alike. Parallel turns share the one Ollama, so "
-            "they trade speed for company.")
+            "deck alike. Parallel turns share the one local "
+            "engine, so they trade speed for company.")
         blurb.setObjectName("muted"); blurb.setWordWrap(True)
         lay.addWidget(blurb)
         self.rows_list = QListWidget()
@@ -17293,9 +17635,9 @@ HOW_TO_USE_SECTIONS = [
      "pick: its size, whether it fits this PC's RAM at your "
      "context setting, and where it came from. Cloud models "
      "carry no fit badge.\n\n"
-     "To add a model, use the Models window: type an Ollama "
-     "tag and press Pull, and Forge pulls it through the Run "
-     "window, so you watch it download like any other run."),
+     "To add a model, use the Models window: download a "
+     "roster model there, or put a GGUF model file in Forge's "
+     "models folder and it appears in the list."),
     ("Pick a mode",
      "The mode dropdown sits in the header, beside the model "
      "dropdown. It sets what the agent is allowed to do.\n\n"
@@ -17720,6 +18062,11 @@ class ForgeWindow(QMainWindow):
         self._copy_thread = None
         self._models_thread = None
         self._startup_unload_thread = None
+        # Fyrn embed: the curated download in flight, if any
+        # (ModelDownloadThread + its tag) — the Models window's
+        # rows read the tag to draw their Stop state.
+        self._download_thread = None
+        self._download_tag = None
         self._maintenance_thread = None
         self._run_thread = None
         # Auto-update (2026-11-17 order): the check/download
@@ -17797,6 +18144,7 @@ class ForgeWindow(QMainWindow):
         self.reload_extensions()
         self.extension_created.connect(self._on_extension_created)
         self.deck = DeckServer(self)
+        self.deck.auth_failures_noted.connect(self._on_deck_auth_failures)
         self.deck.stop_requested.connect(self._on_phone_stop)
         self.deck.mode_changed.connect(self._on_phone_mode)
         self.deck.council_changed.connect(self._on_phone_council)
@@ -17902,6 +18250,16 @@ class ForgeWindow(QMainWindow):
         # (F8: no timeout) until it is presented.
         self._secret_queue = []
         self._secret_presenting = False
+        # Combined-list C5 (2026-11-13): the trust-ask in-flight flag
+        # — the mirror of _secret_presenting above, for the project
+        # hooks/verify trust ask. While it is set, the scheduler tick
+        # defers, deck delivery queues, and a second _turn_config
+        # declines to ask again instead of stacking a second dialog
+        # on top of the open one (the ask is a modal exec() whose
+        # nested event loop keeps delivering timer events). Set
+        # around the dialog in _ask_project_hooks_trust, cleared in
+        # its finally on EVERY exit path.
+        self._trust_ask_presenting = False
         # Inbox mode (VS Code 1.146, adapted — owner order
         # 2026-11-11): the triage store is app-level (the Inbox
         # spans all projects) and survives a restart; _inbox_undo
@@ -17975,6 +18333,10 @@ class ForgeWindow(QMainWindow):
                              skills=[s.name for s in self.skills],
                              plugins=[p.pid for p in self.plugins])
         self._restore_resume_state()
+        # C4: the startup vault health check — one line in the log
+        # and on the Privacy window. Fail-soft by design: the check
+        # itself never blocks or crashes startup.
+        self._run_vault_health_check()
 
     # ---------- extensions (skills / plugins / connectors) ----------
     def _known_plugins_for_load(self):
@@ -18658,7 +19020,8 @@ class ForgeWindow(QMainWindow):
                                  broken_skills=getattr(self, "_broken_skills", []),
                                  modules_app_dir=APP_DIR,
                                  modules_bundled_dir=ROOT_DIR / "bundled_modules",
-                                 modules_sources=self._modpdf_self_sources)
+                                 modules_sources=self._modpdf_self_sources,
+                                 modules_project_root=self._open_project_root())
         if dialog.exec() == QDialog.Accepted:
             disabled_skills, disabled_plugins, config, rules, skribe_on, disabled_tools = dialog.values()
             self.settings["permission_rules"] = rules
@@ -18908,6 +19271,24 @@ class ForgeWindow(QMainWindow):
         if denial_key in denials:
             return False
         label = "hooks" if kind == "hooks" else "verify commands"
+        if getattr(self, "_trust_ask_presenting", False):
+            # Combined-list C5: a trust ask is already on screen —
+            # the scheduler timer, the message drain, or a deck
+            # prompt reached this turn while the owner's answer is
+            # still pending. Do NOT stack a second dialog, and do
+            # NOT record a denial: this turn simply runs without the
+            # content (untrusted content never runs), and the answer
+            # the owner gives to the open ask applies from the next
+            # turn. A synchronous "wait" is impossible here — the
+            # open ask is a modal exec() that needs this same event
+            # loop to answer — so "not yet trusted" is the safe
+            # direction, and the first ask's answer is reused
+            # through the stored hash, not a second dialog.
+            self.log(f"Project {label} skipped for {workspace}. A "
+                     "trust question is already on screen, so this "
+                     "turn runs without them; the answer applies "
+                     "from the next turn.")
+            return False
         if self._ask_project_hooks_trust(kind, commands):
             if not isinstance(store, dict):
                 store = {}
@@ -18952,9 +19333,12 @@ class ForgeWindow(QMainWindow):
         dialog = ApprovalDialog(self, "CODE FORGE shell",
                                 f"project {label}", target, description,
                                 show_remember=False)
-        self.deck.set_state(pending={"tool": f"project {label}",
-                                     "target": target,
-                                     "description": description[:1500]})
+        # C8: the pending card is deck feed too — scrubbed before
+        # it is set, like the conversation slice and log tail.
+        self.deck.set_state(pending=scrub_mod.scrub_obj(
+            {"tool": f"project {label}",
+             "target": target,
+             "description": description[:1500]}))
 
         def _phone(ok):
             if dialog.isVisible():
@@ -18967,15 +19351,28 @@ class ForgeWindow(QMainWindow):
         self.deck.approval_answered.connect(_phone)
         _stop_as_deny = lambda: _phone(False)  # noqa: E731 — phone Stop = denial, as with tool approvals
         self.deck.stop_requested.connect(_stop_as_deny)
+        # Combined-list C5: the in-flight flag — set before exec()
+        # and cleared in the finally on EVERY exit path (answer,
+        # denial, dialog close, exception). A stuck flag would
+        # silently stop all trust asks, so the clear is the first
+        # line of the finally, ahead of the deck cleanup.
+        self._trust_ask_presenting = True
         try:
             return dialog.exec() == QDialog.Accepted and dialog.approved
         finally:
+            self._trust_ask_presenting = False
             try:
                 self.deck.approval_answered.disconnect(_phone)
                 self.deck.stop_requested.disconnect(_stop_as_deny)
             except Exception:
                 pass
             self.deck.set_state(pending=None)
+            # A phone prompt held behind this ask drains now: the
+            # drain's 400 ms singleShot lets the triggering send
+            # settle first, so the prompt re-queues if a worker
+            # started, or sends if the send failed to start one.
+            if self._phone_queue:
+                self._drain_phone_queue()
 
     # ---------- settings ----------
     def load_settings(self):
@@ -19084,6 +19481,23 @@ class ForgeWindow(QMainWindow):
             log = getattr(self, "log", None)
             if callable(log):
                 log(f"Settings could not be saved: {exc}")
+
+    def _run_vault_health_check(self):
+        """Combined-list C4: stat the app dir + private files and
+        decrypt-check every vault entry, once at startup (called
+        at the end of __init__, after the UI exists). The result
+        is one log line plus the one-line status the Privacy
+        window shows (self._vault_health_line). Never raises — a
+        broken check logs and the bench carries on."""
+        self._vault_health_line = ""
+        try:
+            result = vault_mod.health_check(APP_DIR)
+        except Exception as exc:  # the check must not break startup
+            self.log(f"Vault health check could not run ({exc})")
+            return
+        self._vault_health_line = result["line"]
+        self.log(result["line"] if result["healthy"]
+                 else "⚠ " + result["line"])
 
     def apply_density(self):
         """G5: (re)apply the global stylesheet for the saved density
@@ -19371,7 +19785,7 @@ class ForgeWindow(QMainWindow):
         self._loaded_box = loaded_box
         hl.addSpacing(8)
         self.model_combo = QComboBox(); self.model_combo.setMinimumWidth(115)
-        self.model_combo.setToolTip("Select an installed Ollama model")
+        self.model_combo.setToolTip("Select an installed local model")
         hl.addWidget(self.model_combo)
         # H1: the privacy badge — where THIS conversation's
         # messages are processed, read off the same combo text
@@ -19411,7 +19825,7 @@ class ForgeWindow(QMainWindow):
         # Connection is a LIGHT, not a sentence (owner's call): orange = connected, red = not.
         self.connection = QLabel("●")
         self.connection.setStyleSheet(f"color:{TOKENS['text_muted']};font-size:17px;")
-        self.connection.setToolTip("Checking Ollama…")
+        self.connection.setToolTip("Checking the local engine…")
         hl.addWidget(self.connection)
         # HeaderFit: the two-row layout, built once and empty until
         # the first narrow flip (row 1: title + gauges + loaded;
@@ -19824,6 +20238,17 @@ class ForgeWindow(QMainWindow):
         self.deck_url.setWordWrap(True)
         self.deck_url.setTextInteractionFlags(Qt.TextSelectableByMouse)
         control_sec.body_layout.addWidget(self.deck_url)
+        # C2: the honest copy, beside the link itself.
+        self.deck_warning = QLabel(DECK_HONEST_COPY)
+        self.deck_warning.setWordWrap(True)
+        self.deck_warning.setObjectName("muted")
+        control_sec.body_layout.addWidget(self.deck_warning)
+        # C9: rejected-connection count, filled in when the deck
+        # reports auth failures; empty until then.
+        self.deck_auth_label = QLabel("")
+        self.deck_auth_label.setWordWrap(True)
+        self.deck_auth_label.setObjectName("muted")
+        control_sec.body_layout.addWidget(self.deck_auth_label)
         il.addWidget(control_sec)
         self.accordions["agent_control"] = control_sec
         # Note 24: the activity log is a DOCK — closable from the dock
@@ -19858,7 +20283,7 @@ class ForgeWindow(QMainWindow):
             lambda *_: self._split_save_timer.start())
         self.setCentralWidget(root)
         self.setStatusBar(QStatusBar())
-        self.statusBar().showMessage("Ready · Local-first · Ollama")
+        self.statusBar().showMessage("Ready · Local-first · Local engine")
         # Note 24: register the docks and restore the persisted layout —
         # the bench reopens the way the owner left it.
         self._docks = {}
@@ -19907,8 +20332,11 @@ class ForgeWindow(QMainWindow):
         self.act_welcome = menu.addAction("☕   Donate / Support Code Forge…", self.show_welcome)
         self.act_welcome.setToolTip("Code Forge is free. Support its development via the owner's Cash App")
         self.act_deck_qr = menu.addAction("📱   Deck QR code…", self._show_deck_link)
+        # C2: the honest copy rides the tooltip too — all three
+        # sentences; a tooltip wraps, so nothing is cut.
         self.act_deck.setToolTip("Serve a local-network phone page: watch the agent, approve from your "
-                                 "phone, send prompts. Token in the URL. Shown only here.")
+                                 "phone, send prompts. Token in the URL. Shown only here. "
+                                 + DECK_HONEST_COPY)
         self.act_rescan = menu.addAction("↻   Rescan skills && plugins", self.rescan_extensions)
         self.act_rescan.setToolTip("Pick up skills/plugins created since launch: including ones the agent just wrote (Note 18)")
         self.act_update = menu.addAction("⬆   Update && restart…", self.apply_update)
@@ -19917,6 +20345,14 @@ class ForgeWindow(QMainWindow):
                                           "The launch check is silent; this one always answers in plain words")
         self.act_maintenance = menu.addAction("🛠   Forge maintenance…", self.open_maintenance_window)
         self.act_maintenance.setToolTip("Item #69: the dedicated cloud self-maintenance room. Groq/Gemini/EXAONE repair Forge itself in a guarded work copy; you approve any install")
+        # C14: the owner-triggered history scrub, beside the
+        # maintenance action: the two data-care actions together.
+        self.act_scrub_history = menu.addAction(
+            "🧹   Scrub old history for secrets…", self._scrub_history_now)
+        self.act_scrub_history.setToolTip(
+            "Re-run the secret scrub over old chats and logs from "
+            "before the vault. Originals are backed up as "
+            ".pre-scrub files first")
         self.act_design_shell_approve = menu.addAction(
             "🎨   Approve Design Shell job", self._design_gate_approve_clicked)
         self.act_design_shell_approve.setToolTip(
@@ -20489,6 +20925,78 @@ class ForgeWindow(QMainWindow):
         win.raise_()
         win.activateWindow()
 
+    def _scrub_history_now(self):
+        """Combined-list C14: the owner-triggered history scrub —
+        old chats + event logs, re-scrubbed in place with
+        .pre-scrub backups. Counts only, never values; the backup
+        note is honest about the originals still being on disk."""
+        try:
+            result = storage_mod.scrub_history(
+                APP_DIR / "conversations.sqlite3", APP_DIR / "logs")
+        except Exception as exc:
+            QMessageBox.warning(
+                self, "Scrub old history",
+                f"The history scrub could not run: {exc}")
+            return
+        counts = (f"{result['redactions']} redactions in "
+                  f"{result['conversations']} conversation(s) / "
+                  f"{result['log_lines']} log line(s).")
+        if result["errors"]:
+            QMessageBox.warning(
+                self, "Scrub old history",
+                "The scrub finished with problems:\n"
+                + "\n".join(result["errors"][:5])
+                + "\n\n" + counts)
+            return
+        if not result["files_changed"]:
+            QMessageBox.information(
+                self, "Scrub old history",
+                "No secrets found in old history. Nothing was "
+                "changed, and no backup was made.")
+            return
+        QMessageBox.information(
+            self, "Scrub old history",
+            counts + "\n\n"
+            "The originals were backed up first as .pre-scrub "
+            "files in the data folder. Those backups still hold "
+            "the unscrubbed text. Delete them once you have "
+            "checked the scrub worked.")
+
+    def _maybe_offer_history_scrub(self):
+        """Combined-list C14: the one-time upgrade offer — chats
+        and logs from before the vault may still hold secrets the
+        live scrub never saw. Offered once, ever: the setting is
+        recorded whether the owner scrubs or declines, and a fresh
+        install with no history to scrub is marked offered
+        without asking. Returns True when the offer was shown."""
+        if self.settings.get("history_scrub_offered"):
+            return False
+        has_history = False
+        try:
+            has_history = len(self.store.recent(1)) > 0
+        except Exception:
+            has_history = False
+        if not has_history:
+            try:
+                has_history = any(
+                    (APP_DIR / "logs").glob("forge-*.jsonl"))
+            except Exception:
+                has_history = False
+        self.settings["history_scrub_offered"] = True
+        self.save_settings()
+        if not has_history:
+            return False
+        answer = QMessageBox.question(
+            self, "Scrub old history for secrets?",
+            "Chats and logs from before the vault may still hold "
+            "API keys or passwords the live scrub never saw. "
+            "Scrub them now? Originals are backed up first as "
+            ".pre-scrub files.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            self._scrub_history_now()
+        return True
+
     def open_notes_window(self):
         """H5: the session notes room: single instance, refreshed
         on open so the editor shows the current conversation's
@@ -20515,47 +21023,109 @@ class ForgeWindow(QMainWindow):
         win.raise_()
         win.activateWindow()
 
-    # Scout phase 1: an Ollama tag is ONE shell token — letters,
-    # digits and the . _ : / - characters tags are made of.
-    # Anything else (spaces, quotes, ; & | $ `) never reaches a
-    # command string, so a tag can never smuggle a second
-    # command into the Run window's shell.
-    _PULL_TAG_PATTERN = r"^[A-Za-z0-9._:/-]+$"
-
-    def pull_model_via_terminal(self, tag):
-        """Scout phase 1 (owner's correction, 2026-11-09):
-        pulling a model means the TERMINAL pulls it. Forge
-        opens the Run window and starts "ollama pull <tag>"
-        through the run surface's own machinery (start_run),
-        so the pull streams into a run block like any other
-        run and the Run window's Stop stops it. No HTTP pull
-        client, by the owner's word.
-
-        Returns True when the command was handed to the run
-        surface. A refused tag (empty, or not a single strict
-        tag token) and a busy run surface return False and say
-        why on the Models window's pull note. Phase 2's scout
-        proposals call this same entry."""
+    def download_model(self, tag):
+        """Fyrn embed: the Models window's Download routing —
+        the single entry every download affordance takes.
+        Starts forge/model_download's resumable downloader on
+        a ModelDownloadThread into Forge's models folder; the
+        progress, the stop, and the outcome all report on the
+        Models window's download note, and a landed model
+        refreshes the model list so it lands in the combo and
+        the room. Returns True when a download started. A tag
+        with no verified mapping, and a second download while
+        one is running, return False and say why on the note."""
         tag = str(tag or "").strip()
         win = getattr(self, "models_win", None)
-        if not tag or not re.match(self._PULL_TAG_PATTERN, tag):
+        if download_mod.mapping_for(tag) is None:
             if win is not None:
                 win.show_pull_note(
-                    "That doesn't look like an Ollama tag. Use "
-                    "a single tag like qwen3:4b or user/model:"
-                    "tag, with no spaces or shell characters.")
+                    f"{tag} is not available for download yet: "
+                    "no verified source file is published "
+                    "for it. Models already on this PC still "
+                    "work as they are.")
             return False
-        if self.run_is_running():
+        running = getattr(self, "_download_thread", None)
+        if running is not None and running.isRunning():
             if win is not None:
                 win.show_pull_note(
-                    "A run is already going in the Run window: "
-                    "stop it or let it finish, then pull.")
+                    "A download is already going: stop it or "
+                    "let it finish, then download this one.")
             return False
         if win is not None:
-            win.show_pull_note("")
-        self.open_run_window()
-        self.start_run(f"ollama pull {tag}", self.workspace)
+            win.show_pull_note(f"Downloading {tag}…")
+        thread = ModelDownloadThread(
+            tag, local_engine_mod.default_models_dir())
+        thread.progress.connect(self._on_download_progress)
+        thread.done.connect(
+            lambda landed, t=tag: self._on_download_done(t, landed))
+        thread.failed.connect(
+            lambda reason, t=tag: self._on_download_failed(t, reason))
+        thread.cancelled.connect(
+            lambda t=tag: self._on_download_cancelled(t))
+        thread.finished.connect(
+            lambda th=thread: self._download_thread_settled(th))
+        self._download_thread = thread
+        self._download_tag = tag
+        if win is not None:
+            win.refresh()
+        thread.start()
         return True
+
+    def cancel_model_download(self):
+        """The download row's Stop: set the downloader's
+        cancel event. The partial file stays where it is;
+        downloading the same tag again resumes from it."""
+        thread = getattr(self, "_download_thread", None)
+        if thread is not None and thread.isRunning():
+            thread.cancel()
+
+    def _download_thread_settled(self, thread):
+        if getattr(self, "_download_thread", None) is thread:
+            self._download_thread = None
+            self._download_tag = None
+        thread.deleteLater()
+        win = getattr(self, "models_win", None)
+        if win is not None and win.isVisible():
+            win.refresh()
+
+    def _on_download_progress(self, done, total):
+        win = getattr(self, "models_win", None)
+        if win is None:
+            return
+        tag = getattr(self, "_download_tag", "") or "model"
+        if total:
+            win.show_pull_note(
+                f"Downloading {tag}… "
+                f"{modelfit_mod.format_gb(done)} of "
+                f"{modelfit_mod.format_gb(total)} GB "
+                f"({100 * done // total}%)")
+        else:
+            win.show_pull_note(
+                f"Downloading {tag}… "
+                f"{modelfit_mod.format_gb(done)} GB so far")
+
+    def _on_download_done(self, tag, landed):
+        win = getattr(self, "models_win", None)
+        if win is not None:
+            win.show_pull_note(
+                f"Downloaded {tag}. It is in the model list "
+                "now.")
+        self.log(f"Downloaded model {tag}.")
+        self.refresh_models_async()
+
+    def _on_download_failed(self, tag, reason):
+        win = getattr(self, "models_win", None)
+        if win is not None:
+            win.show_pull_note(str(reason))
+        self.log(f"Download of {tag} failed: {reason}")
+
+    def _on_download_cancelled(self, tag):
+        win = getattr(self, "models_win", None)
+        if win is not None:
+            win.show_pull_note(
+                f"Download of {tag} stopped. Download it "
+                "again to pick up where it left off.")
+        self.log(f"Download of {tag} stopped by the owner.")
 
     def open_models_window(self):
         """H4: the models room: single instance, refreshed on
@@ -20596,11 +21166,11 @@ class ForgeWindow(QMainWindow):
     def unload_all_models(self):
         """The manual residency reset (owner's tuning list,
         2026-11-11): one click in the Models window unloads every
-        local model Ollama currently holds in RAM, whether the
-        Light Machine profile is on or off. Provider models are
-        not Ollama models and are never touched. Fails soft — the
-        answer is always one plain line, logged here and returned
-        for the window to show."""
+        local model the engine currently holds in RAM, whether
+        the Light Machine profile is on or off. Provider models
+        never live in this RAM and are never touched. Fails
+        soft — the answer is always one plain line, logged here
+        and returned for the window to show."""
         outcome, names = light_mod.unload_all_models(self.client)
         if outcome == "unloaded":
             line = (f"Unloaded {len(names)} model"
@@ -20608,11 +21178,11 @@ class ForgeWindow(QMainWindow):
         elif outcome == "none":
             line = "No models were loaded."
         elif outcome == "failed":
-            line = ("Unload all models: Ollama didn't release "
-                    "any of the loaded models.")
+            line = ("Unload all models: the local engine "
+                    "didn't release any of the loaded models.")
         else:
-            line = ("Unload all models: couldn't reach Ollama: "
-                    "nothing was unloaded.")
+            line = ("Unload all models: the local engine "
+                    "didn't answer, so nothing was unloaded.")
         self.log(line)
         return line
 
@@ -20746,14 +21316,24 @@ class ForgeWindow(QMainWindow):
         records — a failure is a log line, nothing more."""
         if not (text or "").strip():
             return
+        recorded = False
         try:
             artifacts_mod.record(
                 workspace or self.workspace, kind, title, text,
                 conversation_id=(conversation_id
                                  if conversation_id is not None
                                  else self.conversation_id))
+            recorded = True
         except Exception as exc:
             self.log(f"Artifact capture failed ({kind}): {exc}")
+        # modpdf branch 2: a filed plan, design or architect
+        # document is the raw material for the project's own
+        # module scaffold (Soul, Rules, Design Philosophy,
+        # Memory), generated from it when those sources are
+        # missing.
+        if recorded and kind in ("plan", "design", "architect"):
+            self._scaffold_project_modules(
+                workspace or self.workspace, kind, text)
 
     # ---------- Project Knowledge: distillation after a turn ----------
 
@@ -21369,45 +21949,7 @@ class ForgeWindow(QMainWindow):
             self._note_monitor_alert(alert)
         self.deck.set_state(monitor={
             "alerts": self._run_monitor.active(), "watching": False})
-        # Scout phase 1: a terminal pull that finished cleanly
-        # changed what Ollama holds — refresh the model list so
-        # the new model lands in the combo and the Models room
-        # (whose own refresh rides the apply path). F15 (U24):
-        # a pull that stopped or failed says so on the pull note
-        # with the next step — pull the same tag again, and
-        # Ollama picks up where it left off (ollama's own
-        # server/download.go: Prepare() restores the -partial-*
-        # part files and the re-pull requests only the missing
-        # byte ranges; the gate evidence is in f8-verify).
-        if block is not None and block.command.startswith(
-                "ollama pull "):
-            if code == 0 and not stopped:
-                self.refresh_models_async()
-            else:
-                self._note_stopped_pull(block.command, stopped)
         self._set_run_controls(False)
-
-    def _note_stopped_pull(self, command, stopped):
-        """F15 (U24/U17): a stopped or failed pull leaves a
-        partial download behind — the pull note says the next
-        step in plain words, next to the field it came from.
-        The claim is true per Ollama's own source (see
-        _on_run_finished): a re-pull resumes from the last
-        completed chunk. A pull that never started (the
-        _on_run_failed path) has nothing to resume, so it
-        never reaches this helper."""
-        tag = str(command or "")[len("ollama pull "):].strip()
-        win = getattr(self, "models_win", None)
-        if win is None:
-            return
-        verb = "stopped" if stopped else "failed"
-        if tag:
-            text = (f"Pull {verb}. Pull {tag} again to pick up "
-                    "where it left off.")
-        else:
-            text = (f"Pull {verb}. Pull the same tag again to "
-                    "pick up where it left off.")
-        win.show_pull_note(text)
 
     def _on_run_failed(self, message):
         self.run_status.setText(f"could not start: {message}")
@@ -22240,6 +22782,27 @@ class ForgeWindow(QMainWindow):
                 snap = governor.snapshot(self.client.base_url, timeout=0.7)
             except Exception:
                 snap = {}
+            # Fyrn embed: the governor reads residency from the
+            # bridge's /api/ps over HTTP. The embedded engine has
+            # no HTTP face, so when the snapshot shows nothing
+            # resident, fill the resident set from the client —
+            # the ModelManager (embedded) or the bridge,
+            # whichever is in charge — so the header's IN RAM
+            # readout tells the truth in both modes.
+            if snap and not snap.get("ollama_loaded"):
+                try:
+                    resident = self.client.ps() or []
+                    names = [m.get("name") for m in resident
+                             if isinstance(m, dict) and m.get("name")]
+                    if names:
+                        snap["ollama_loaded"] = names
+                        snap["ollama_loaded_sizes"] = {
+                            m["name"]: (m.get("size") or 0)
+                            for m in resident
+                            if isinstance(m, dict) and m.get("name")}
+                        snap["ollama_running"] = True
+                except Exception:
+                    pass
             self._gauge_busy = False
             if snap:
                 self.gauge_ready.emit(snap)
@@ -22506,6 +23069,10 @@ class ForgeWindow(QMainWindow):
         if not any(e.get("path") == folder for e in self.projects):
             self.projects.append({"name": Path(folder).name, "path": folder})
         self.set_project(folder)
+        # modpdf branch 2: a created project starts its Project
+        # Memory from its own record; Soul, Rules and Design
+        # Philosophy wait for a real plan or design document.
+        self._seed_project_modules(folder)
         self.save_settings()
         # Git start (2026-11-11): a project begins with version
         # history — git init + the scaffold as its first snapshot.
@@ -22701,8 +23268,30 @@ class ForgeWindow(QMainWindow):
         _add("house rules", 0, HOUSE_RULES)
         instructions = proj.project_instructions(self.workspace)
         if instructions:
-            _add("project instructions", 1,
-                 "Project instructions (owner-written, this project only):\n" + instructions)
+            # modpdf branch 2: in a registered project the
+            # instructions ride as the Project Instructions
+            # knowledge module (standing, loaded by the pack
+            # below), so the prompt keeps this pointer and the
+            # text itself is not carried twice. The module's
+            # toggle in Customize governs: turned off, the
+            # instructions do not ride at all. Outside a
+            # registered project the text rides wholesale,
+            # exactly as it did before project modules existed.
+            _proj_root = self._open_project_root()
+            if _proj_root and modpdf_mod.module_enabled(
+                    modpdf_mod.project_area(_proj_root),
+                    "project-instructions") is False:
+                pass  # the owner turned the module off
+            elif _proj_root:
+                _add("project instructions", 1,
+                     "Project instructions: the owner's "
+                     "instructions for this project "
+                     "(.forge/instructions.md). Their full text "
+                     "rides as the Project Instructions knowledge "
+                     "module.")
+            else:
+                _add("project instructions", 1,
+                     "Project instructions (owner-written, this project only):\n" + instructions)
         brief = knowledge_mod.brief_text(self.workspace)
         if brief:
             # modpdf (2026-11-21): the brief's full text no longer
@@ -22807,7 +23396,8 @@ class ForgeWindow(QMainWindow):
             modpack = modpdf_mod.assemble_pack(
                 APP_DIR, mode_now, self.messages, _mod_num_ctx,
                 self_sources=self._modpdf_self_sources(),
-                bundled_dir=ROOT_DIR / "bundled_modules")
+                bundled_dir=ROOT_DIR / "bundled_modules",
+                project_root=self._open_project_root())
         except Exception:
             modpack = None
         # CR1 (Learnings loop): the owner's taught review learnings
@@ -22940,6 +23530,65 @@ class ForgeWindow(QMainWindow):
                 pass
         return "\n\n".join(parts)
 
+    def _open_project_root(self):
+        """modpdf branch 2: the workspace as a project root when
+        it is one of the owner's registered projects, else None.
+        Only a registered project's own modules may load, and
+        only while it is the open workspace: a chat in another
+        project, or in no project, never sees them."""
+        try:
+            for entry in self.projects or []:
+                if entry.get("path") == self.workspace:
+                    return self.workspace
+        except Exception:
+            pass
+        return None
+
+    def _seed_project_modules(self, root):
+        """modpdf branch 2: seed a newly created project's
+        Project Memory from its own record and register its
+        project modules. Problems are logged, never raised:
+        project creation must not fail over a module view."""
+        try:
+            modpdf_mod.seed_creation_memory(root)
+        except Exception as exc:
+            self.log(f"Project modules: the project memory "
+                     f"could not be seeded ({exc}).")
+
+    def _scaffold_project_modules(self, workspace, kind, text):
+        """modpdf branch 2: a filed plan, design or architect
+        document seeds the project's own module sources (Soul,
+        Rules, Design Philosophy, Memory) from the project's
+        real documents, when those sources are missing. The
+        other kinds' texts come from the newest filed artifact
+        of each kind, so whichever document lands last completes
+        the set. Seed-only and best-effort: capture must never
+        break over a scaffold problem."""
+        try:
+            texts = {"plan": "", "design": "", "architect": ""}
+            texts[kind] = text
+            for other in ("plan", "design", "architect"):
+                if other == kind:
+                    continue
+                for entry in artifacts_mod.list_artifacts(workspace):
+                    if entry.get("kind") == other:
+                        texts[other] = artifacts_mod.read_text(
+                            workspace, entry)
+                        break
+            created, problems = modpdf_mod.generate_project_scaffold(
+                workspace, plan_text=texts["plan"],
+                design_text=texts["design"],
+                architect_text=texts["architect"],
+                project_name=Path(workspace).name)
+            if created:
+                self.log("Project modules seeded from the "
+                         "project's documents: "
+                         + ", ".join(created) + ".")
+            for problem in problems:
+                self.log("Project modules: " + problem)
+        except Exception:
+            pass
+
     def _modpdf_self_sources(self):
         """modpdf Addition 1: the living stores as module
         sources. Each value is the store's current injectable
@@ -23036,6 +23685,20 @@ class ForgeWindow(QMainWindow):
         for problem in problems:
             try:
                 self.log("Knowledge modules: " + problem)
+            except Exception:
+                pass
+        # Branch 2: the open project's own module views refresh
+        # on the same beat, so the Customize project group and
+        # the next turn both read current project sources.
+        _root = self._open_project_root()
+        if _root:
+            try:
+                for problem in modpdf_mod.refresh_project_modules(
+                        _root):
+                    try:
+                        self.log("Project modules: " + problem)
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -23961,6 +24624,20 @@ class ForgeWindow(QMainWindow):
 
     # ---------- Design Shell bridge: tool + owner gate (B1) ----------
 
+    def _design_bridge_ps_check(self):
+        """The Design Shell busy guard's residency read (Fyrn
+        embed): the resident model names from this window's own
+        client — the ModelManager (embedded) or the bridge,
+        whichever is in charge — or None when the client cannot
+        answer, which the guard reads as unreachable and fails
+        open, exactly as its HTTP read did."""
+        try:
+            resident = self.client.ps() or []
+        except Exception:
+            return None
+        return [str(m.get("name")) for m in resident
+                if isinstance(m, dict) and m.get("name")]
+
     def _design_shell_tool(self, args, workspace):
         """The design_shell tool handler: a thin adapter over
         forge/designshell_bridge.Bridge, bound to the turn's
@@ -23976,7 +24653,14 @@ class ForgeWindow(QMainWindow):
             workspace, settings=self.settings,
             ollama_url=str(self.settings.get(
                 "ollama_url", "http://127.0.0.1:11434")
-                or "http://127.0.0.1:11434"))
+                or "http://127.0.0.1:11434"),
+            # Fyrn embed: the busy guard asks the app's own
+            # client what is resident (the ModelManager or the
+            # bridge, whichever is in charge) instead of only
+            # the HTTP face the embedded engine does not have.
+            # A client that cannot answer reads as unreachable
+            # (None) and the guard fails open, as it always has.
+            ps_check=self._design_bridge_ps_check)
         result = bridge.act(args)
         action = str((args or {}).get("action", "") or "").strip().lower()
         if action == "plan":
@@ -24474,6 +25158,17 @@ class ForgeWindow(QMainWindow):
     def _scheduler_tick(self):
         if self.worker and self.worker.isRunning():
             return
+        if getattr(self, "_trust_ask_presenting", False):
+            # Combined-list C5: a project trust question is on
+            # screen — the ask is a modal exec() whose nested event
+            # loop keeps delivering this timer, and firing the job
+            # now would stack a second trust dialog on top of it.
+            # The job stays due and retries on the next tick, exactly
+            # the existing retry semantics for a send that did not
+            # start.
+            self.log("Scheduler: a project trust question is on "
+                     "screen. The due job waits for the next tick.")
+            return
         jobs = list(self.settings.get("scheduled_jobs", []))
         due = sched.due_jobs(jobs)
         if not due:
@@ -24893,6 +25588,8 @@ class ForgeWindow(QMainWindow):
             self.deck.stop()
             self.act_deck.setText("📱   Phone deck: OFF")
             self.deck_url.setText("")
+            # C9: the count belongs to the session that just ended.
+            self.deck_auth_label.setText("")
             dlg = getattr(self, "_deck_link_dialog", None)
             if dlg is not None:
                 dlg.close()
@@ -24910,6 +25607,8 @@ class ForgeWindow(QMainWindow):
             self._deck_sync()
             self.act_deck.setText("📱   Phone deck: ON")
             self.deck_url.setText(self.deck.url)
+            # C9: a new session starts its count at zero.
+            self.deck_auth_label.setText("")
             # S4 (audit S1-07): the log is a FULL-capture record —
             # the deck's key never goes in it. Host:port only; the
             # full link lives on screen and in the QR window.
@@ -24981,7 +25680,13 @@ class ForgeWindow(QMainWindow):
         at_cap = len([s for s in self._live_streams()
                       if not self._is_stage(s)]) \
             >= self._max_parallel_turns()
-        if (self.worker and self.worker.isRunning()) or fold_busy or at_cap:
+        # Combined-list C5: while a project trust question is on
+        # screen, a phone prompt queues instead of sending — sending
+        # now would run _turn_config under the open dialog and stack
+        # a second ask. The ask's finally drains the queue once the
+        # owner answers.
+        trust_asking = getattr(self, "_trust_ask_presenting", False)
+        if (self.worker and self.worker.isRunning()) or fold_busy or at_cap or trust_asking:
             # Sweep R51: the queue was unbounded — a phone (or a
             # stuck sender) could pile prompts up all day and the
             # bench would play them back for hours. Twenty held is
@@ -24996,10 +25701,20 @@ class ForgeWindow(QMainWindow):
             self._phone_queue.append(text)
             self._phone_queue_ws.append(self.workspace)
             position = len(self._phone_queue)
-            self.log(f"📱 Phone prompt queued until the current turn ends "
+            # C5: when the trust ask is the ONLY reason the prompt
+            # queues, say so — no turn is running, so "until the
+            # current turn ends" would be a lie about what it waits
+            # on. When a turn is also running, the turn is what the
+            # prompt actually waits for.
+            turn_busy = ((self.worker and self.worker.isRunning())
+                         or fold_busy or at_cap)
+            waits_for = ("the project trust question is answered"
+                         if trust_asking and not turn_busy
+                         else "the current turn ends")
+            self.log(f"📱 Phone prompt queued until {waits_for} "
                      f"(#{position} in line).")
             if position == 1:
-                return True, "Queued. It runs when the current turn ends."
+                return True, f"Queued. It runs when {waits_for}."
             return True, (f"Queued · #{position} in line; it runs after "
                           f"the prompts ahead of it.")
         self.log("📱 Phone prompt received.")
@@ -25518,11 +26233,29 @@ class ForgeWindow(QMainWindow):
                 if len(convo) >= 6:
                     break
         convo.reverse()
-        fields["conversation"] = convo
+        # C8: the deck feed is a live push over plain HTTP — the
+        # SAME central scrub the persisted path uses, so a secret
+        # in a message or a log line never reaches the phone in
+        # the clear. One scrubber, two call sites.
+        fields["conversation"] = scrub_mod.scrub_obj(convo)
         self.deck.set_state(**fields)
         self._sync_deck_project()
         self._deck_sync_plan()
-        self.deck.push_log(self._log_lines[-12:])
+        self.deck.push_log(scrub_mod.scrub_obj(self._log_lines[-12:]))
+
+    def _on_deck_auth_failures(self, ip: str, count: int):
+        """Combined-list C9: five rejected deck connections from
+        one IP inside a minute — log it once and show the count
+        in the deck panel. Detection only: no lockout, no disk
+        writes. The IP is in the line, so a stale bookmark
+        polling from the owner's own phone reads as exactly
+        that."""
+        total = self.deck.auth_failure_total
+        self.log(f"Phone deck: {count} rejected connection attempts "
+                 f"from {ip}")
+        self.deck_auth_label.setText(
+            f"⚠ Rejected deck connections this session: {total} "
+            f"(latest: {count} from {ip})")
 
     def _on_phone_stop(self):
         self.log("📱 Stop sent from the phone.")
@@ -25889,14 +26622,26 @@ class ForgeWindow(QMainWindow):
             elif names:
                 self.model_combo.setCurrentIndex(0)
         self.connection.setStyleSheet(f"color:{TOKENS['state_warn']};font-size:17px;")
-        self.connection.setToolTip("Ollama connected")
-        self.log(f"Ollama connected · {len(names)} model(s) available.")
+        # Fyrn embed: the lamp names the transport in charge —
+        # standalone Fyrn's bridge when it answered the probe,
+        # the built-in engine otherwise.
+        try:
+            backend = self.client.local.backend_kind()
+        except Exception:
+            backend = "embedded"
+        if backend == "bridge":
+            self.connection.setToolTip("Fyrn bridge connected")
+            self.log(f"Fyrn bridge connected · {len(names)} model(s) available.")
+        else:
+            self.connection.setToolTip("Built-in engine ready")
+            self.log(f"Built-in engine ready · {len(names)} model(s) available.")
         if not names:
-            self.log("No local models found. Open the Models window to pull one with Ollama.")
-        # Audit B20: surface what Ollama actually holds in RAM right
-        # now — on an 8 GB box the resident set is the budget. Purely
-        # informational: a client without ps(), a failed fetch, or an
-        # empty resident list adds no line and never breaks refresh.
+            self.log("No local models found. Open the Models window to download one, or put a GGUF file in Forge's models folder.")
+        # Audit B20: surface what the local engine actually holds
+        # in RAM right now — on an 8 GB box the resident set is the
+        # budget. Purely informational: a client without ps(), a
+        # failed fetch, or an empty resident list adds no line and
+        # never breaks refresh.
         # Sweep R31: ps() is a network read — it used to run HERE,
         # synchronously on the GUI thread inside every refresh. It
         # now fetches on a daemon thread like tags() and the gauges,
@@ -25932,7 +26677,7 @@ class ForgeWindow(QMainWindow):
         """refresh_models' disconnected half: red lamp, the error in
         the log, and the driver offered as the combo's lone entry."""
         self.connection.setStyleSheet(f"color:{TOKENS['state_error']};font-size:17px;")
-        self.connection.setToolTip("Ollama disconnected")
+        self.connection.setToolTip("Local engine unavailable")
         self.log(message)
         # H4: a failed fetch empties the kept list too — the models
         # room must not keep badging models the combo no longer has.
@@ -26582,7 +27327,7 @@ class ForgeWindow(QMainWindow):
         if not model:
             self._send_refusal = ("No model is installed or selected "
                                   ". Nothing was sent.")
-            QMessageBox.warning(self, "No model", "Install or select an Ollama model first."); return
+            QMessageBox.warning(self, "No model", "Install or select a local model first."); return
         # Item #69: the registry scope/role guard for provider
         # models. A provider model the registry disables, scopes to
         # the other room, or bars from driving is refused HERE —
@@ -27059,6 +27804,14 @@ class ForgeWindow(QMainWindow):
                                   checkpoint_mode=str(self.settings.get(
                                       "shadow_checkpoints", "off") or "off"),
                                   checkpoint_app_dir=APP_DIR,
+                                  # Surface fix (2026-12-22):
+                                  # the tool-group state files
+                                  # live in the app data folder,
+                                  # one per turn; the worker
+                                  # re-reads its own turn's file
+                                  # on every prompt build
+                                  # (forge/toolgroups.py).
+                                  toolgroups_app_dir=APP_DIR,
                                   # Remainder R4: the turn's
                                   # conversation, so the
                                   # export_replay tool writes the
@@ -28591,6 +29344,8 @@ class ForgeWindow(QMainWindow):
             self.projects.append(
                 {"name": Path(dest).name, "path": str(dest)})
         self.set_project(str(dest))
+        # modpdf branch 2: same creation seed as add_project.
+        self._seed_project_modules(str(dest))
         self.save_settings()
         self.log(f"Project created from template "
                  f"'{entry['name']}': {dest}")
@@ -28727,8 +29482,20 @@ class ForgeWindow(QMainWindow):
         """The tool schemas a request carries, for the estimate: the
         builtins plus every extension tool. (Restricted modes send a
         subset, so there the estimate reads a little high — it is an
-        estimate, and it is labeled one.)"""
-        return list(TOOL_SCHEMAS) + [entry[0] for entry in self._extra_tools().values()]
+        estimate, and it is labeled one.) Surface fix (2026-12-22;
+        per-task rework the same day): tool groups apply here too —
+        the gauge reads the group state of the turn in view (this
+        window's current worker and its turn token), re-read from
+        the turn's file in the app data folder on every call, so the
+        gauge and the worker account the same offer. With no turn
+        in view, no groups are on and the gauge reads the core
+        offer (forge/toolgroups.py)."""
+        worker = getattr(self, "worker", None)
+        token = getattr(worker, "toolgroups_token", None) \
+            if worker is not None else None
+        return toolgroups_mod.offered_schemas(
+            list(TOOL_SCHEMAS) + [entry[0] for entry in self._extra_tools().values()],
+            APP_DIR, token)
 
     def _update_context_gauge(self):
         if not hasattr(self, "ctx_bar"):
@@ -29250,9 +30017,11 @@ class ForgeWindow(QMainWindow):
         # dialog shows — one shared classifier, the same words. The
         # pending dict gains a key; its existing keys are untouched.
         risk_text, _risk_kind = perm_mod.classify_risk(name, target, self.workspace)
-        self.deck.set_state(pending={"tool": name, "target": target,
-                                     "description": (deck_description or "")[:1500],
-                                     "risk": risk_text})
+        # C8: scrubbed before it is set (see the trust ask above).
+        self.deck.set_state(pending=scrub_mod.scrub_obj(
+            {"tool": name, "target": target,
+             "description": (deck_description or "")[:1500],
+             "risk": risk_text}))
 
         def _phone(ok):
             if dialog.isVisible():
@@ -29323,8 +30092,10 @@ class ForgeWindow(QMainWindow):
         so there is no resolve_approval and no remember button."""
         dialog = ApprovalDialog(self, "CODE FORGE shell", "maintenance command",
                                 display, reason, show_remember=False)
-        self.deck.set_state(pending={"tool": "maintenance", "target": display,
-                                     "description": (reason or "")[:1500]})
+        # C8: scrubbed before it is set (see the trust ask above).
+        self.deck.set_state(pending=scrub_mod.scrub_obj(
+            {"tool": "maintenance", "target": display,
+             "description": (reason or "")[:1500]}))
 
         def _phone(ok):
             if dialog.isVisible():
@@ -29706,7 +30477,7 @@ class ForgeWindow(QMainWindow):
         # state cleanly as it starts.
         self.agent_state.setText("●  IDLE"); self.agent_state.setStyleSheet(f"color:{TOKENS['state_idle']};font-weight:700;")
         self.ember.set_mode("cooling"); self.ember_label.setText("COOLING")
-        self.statusBar().showMessage("Ready · Local-first · Ollama")
+        self.statusBar().showMessage("Ready · Local-first · Local engine")
         # A failed turn ends the wait too: held phone prompts drain
         # here, after the error dialog above has been dismissed.
         self._drain_phone_queue()
@@ -29752,7 +30523,7 @@ class ForgeWindow(QMainWindow):
             url_warning = ollama_url_warning(
                 new_values.get("ollama_url", ""))
             if url_warning:
-                QMessageBox.warning(self, "Ollama URL", url_warning)
+                QMessageBox.warning(self, "Local engine URL", url_warning)
             # G5: a density change applies to the running app now,
             # through the same save path as every other setting.
             self.apply_density()
@@ -30039,11 +30810,20 @@ def main():
     if pending["status"] in ("dropped", "error"):
         print(f"Code Forge: {pending['reason']}", flush=True)
     window = ForgeWindow(debug_logger=debug_logger)
+    # Fyrn embed (EMBED.md): warm the built-in engine once,
+    # early, on a background thread — the engine import costs
+    # over a minute inside the app, and paying it here keeps
+    # the first model load from paying it inside the load.
+    # Failure-quiet: a missing engine is reported by the first
+    # load, not by startup.
+    threading.Thread(target=local_engine_mod.warm_engine,
+                     daemon=True, name="forge-engine-warm").start()
     if debug_logger is not None:
-        # The Ollama check reads the live setting at report time,
-        # so a changed URL is reflected without a restart.
+        # The local engine check reads the live setting at
+        # report time, so a changed bridge URL is reflected
+        # without a restart.
         debug_logger.register_service(
-            "ollama", lambda: debug_log_mod.check_ollama(
+            "local_engine", lambda: local_engine_status(
                 window.settings.get("ollama_url",
                                     "http://127.0.0.1:11434")))
         debug_logger.register_dependency("PySide6")
@@ -30056,6 +30836,11 @@ def main():
     # there at startup, on top of the ready bench — closing it
     # is starting to run.
     window.show_welcome()
+    # C14: the one-time history-scrub offer, on top of the ready
+    # bench like the welcome screen. Fires once, ever (the
+    # setting is recorded either way), and stays silent on a
+    # fresh install with no history to scrub.
+    window._maybe_offer_history_scrub()
     # Auto-update, the notify half: one silent check per launch,
     # a few seconds after the bench is up so it never delays the
     # first paint. It speaks only when a newer release exists.
