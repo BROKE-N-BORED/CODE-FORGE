@@ -1,5 +1,16 @@
 # Changelog
 
+## v2.9 - 2026-12-26
+
+The face is flattened and quieted: less decoration, and the ember colour is saved for the things it means.
+
+- Buttons are flat now instead of gradient filled, and the surface shades are cut from nineteen down to five levels, so panels sit calmly next to each other instead of each wearing its own tint.
+- Panel borders are a quiet neutral grey. The ember colour now only marks the main action, the keyboard focus, and live state, so when something glows it is telling you something.
+- The meters sit in a quiet tan unless they are warning. Full and hot still show; normal no longer shouts.
+- The welcome text sits directly on the window instead of inside a card, and the section headers lose their bracket numbers.
+- The menu button no longer opens wearing a focus ring, and the cursor starts in the message box, ready to type.
+- One download, engine inside, and everything from v2.8 carries over: the built-in Fyrn engine, project modules, tools called on per task, and the rest.
+
 ## v2.8 - 2026-12-24
 
 The local engine moves inside the app, projects get their own modules, and tools are called on only when a task needs them.

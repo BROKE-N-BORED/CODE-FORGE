@@ -163,7 +163,7 @@ PLUGINS_DIR = ROOT_DIR / "plugins"
 COMMANDS_DIR = ROOT_DIR / "commands"
 # The one version the app presents as current — the window title and
 # the event log's app_start stamp both read it from here.
-APP_VERSION = "2.8"
+APP_VERSION = "2.9"
 
 # Owner's donation link (2026-11-10): Code Forge is free; the
 # welcome screen's donate button and QR both point here — the
@@ -185,9 +185,9 @@ HOUSE_RULES = """House rules (set by the owner, always in force):
 # base theme carried a blue/slate cast that was never approved:
 # every surface, text and border value now sits in the warm
 # family (hue 30–45°), at the lightness it always had):
-# base #12100d · glass panels #221f1a / #201c17 with a top sheen ·
-# amber rim light rgba(255,179,71,0.30) where panels meet the
-# workspace · chat glass #201d18, rim rgba(255,179,71,0.38).
+# base #12100d · panels flat #201c17 (the 2026-12-25 unslop
+# collapsed the surface shades to a 5-value ladder and made the
+# structural rims neutral; amber is focus, hover, primary only).
 # G7 (GUIFX Research Brief #1, 2026-11-09): that palette is now
 # mechanized — TOKENS is the one documented home for every surface,
 # rim, text, accent and border color, every border radius and every
@@ -213,31 +213,31 @@ HOUSE_RULES = """House rules (set by the owner, always in force):
 # literals are T8's job, not this one — deck.py untouched.
 TOKENS = {
     "surface_base": "#12100d",
-    "surface_glass_top": "#332e26",
-    "surface_glass_mid": "#221f1a",
+    "surface_glass_top": "#201c17",
+    "surface_glass_mid": "#201c17",
     "surface_glass_bottom": "#201c17",
-    "surface_chat": "#201d18",
+    "surface_chat": "#201c17",
     "surface_input": "#1b1814",
-    "surface_menu": "#231f1a",
-    "surface_combo_view": "#27231d",
-    "surface_button_top": "#38322a",
-    "surface_button_bottom": "#2d2922",
-    "surface_button_hover": "#433c31",
-    "surface_nav_hover": "#312c25",
+    "surface_menu": "#201c17",
+    "surface_combo_view": "#201c17",
+    "surface_button_top": "#2e2a20",
+    "surface_button_bottom": "#2e2a20",
+    "surface_button_hover": "#38322a",
+    "surface_nav_hover": "#38322a",
     "surface_nav_active": "#2e2a20",
-    "surface_topbar_checked": "#40392f",
-    "surface_menu_selected": "#383229",
-    "surface_splitter": "#3f382e",
-    "surface_compose_top": "#2c2720",
-    "surface_compose_bottom": "#201d18",
+    "surface_topbar_checked": "#38322a",
+    "surface_menu_selected": "#38322a",
+    "surface_splitter": "#38322a",
+    "surface_compose_top": "#201c17",
+    "surface_compose_bottom": "#201c17",
     # T8 (2026-11-12): the danger-button background (deck stop/kill
     # buttons) — the deck's only surface literal with no token.
     "surface_danger": "#571d1d",
-    "rim": "rgba(255,179,71,0.30)",
+    "rim": "rgba(234,230,223,0.14)",
     "rim_hover": "rgba(255,179,71,0.45)",
     "rim_focus": "rgba(255,179,71,0.55)",
-    "rim_chat": "rgba(255,179,71,0.38)",
-    "rim_soft": "rgba(255,179,71,0.18)",
+    "rim_chat": "rgba(234,230,223,0.14)",
+    "rim_soft": "rgba(234,230,223,0.08)",
     "text_base": "#eae6df",
     "text_brand": "#f3ede0",
     "text_muted": "#a39a8b",
@@ -255,7 +255,7 @@ TOKENS = {
     "border_button": "#554c3e",
     "border_input": "#453e33",
     "border_menu": "#4a4236",
-    "progress_chunk": "#b47f4a",
+    "progress_chunk": "#8a7a5f",
     "progress_hot": "#d97a26",
     "progress_crit": "#c0392b",
     "state_idle": "#b8ac9a",
@@ -328,7 +328,7 @@ TOKENS = {
 _STYLE_TEMPLATE = Template("""
 QWidget { background:$surface_base; color:$text_base; font-family:'Inter','Noto Sans',sans-serif; font-size:13px; }
 QMainWindow { background:$surface_base; }
-QFrame#sidebar, QFrame#inspector { background:qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 $surface_glass_top, stop:0.05 $surface_glass_mid, stop:1 $surface_glass_bottom); border:0; }
+QFrame#sidebar, QFrame#inspector { background:$surface_glass_top; border:0; }
 QFrame#sidebar { border-right:1px solid $rim; }
 QFrame#inspector { border-left:1px solid $rim; }
 QFrame#header { background:$surface_glass_mid; border-bottom:1px solid $rim; }
@@ -337,13 +337,13 @@ QLabel#stamp { color:$text_section; font-family:'DejaVu Sans Mono',monospace; fo
 QLabel#muted { color:$text_muted; }
 QLabel#section { color:$text_section; font-size:10px; font-weight:700; letter-spacing:1.6px; }
 QLabel#big { font-size:15px; font-weight:700; color:$text_big; }
-QPushButton { background:qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 $surface_button_top, stop:1 $surface_button_bottom); border:1px solid $border_button; border-radius:$radius_control; padding:$padding_button; color:$text_button; }
+QPushButton { background:$surface_button_top; border:1px solid $border_button; border-radius:$radius_control; padding:$padding_button; color:$text_button; }
 QPushButton:hover { background:$surface_button_hover; border-color:$rim_hover; }
 QPushButton:pressed { background:$surface_glass_bottom; }
 QPushButton:disabled { background:$surface_input; border-color:$border_input; color:$text_muted; }
-QPushButton#primary { background:qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 $accent_primary_top, stop:1 $accent_primary_bottom); border-color:$accent_primary_top; color:$text_white; font-weight:700; }
+QPushButton#primary { background:$accent_primary_bottom; border-color:$accent_primary_top; color:$text_white; font-weight:700; }
 QPushButton#primary:hover { background:$accent_primary_top; }
-QPushButton#primary:pressed { background:$accent_primary_bottom; }
+QPushButton#primary:pressed { background:$surface_glass_bottom; }
 QPushButton#primary:disabled { background:$surface_input; border-color:$border_input; color:$text_muted; }
 QPushButton#nav { text-align:left; background:transparent; border:0; padding:$padding_nav; color:$text_nav; }
 QPushButton#nav:hover { background:$surface_nav_hover; color:$text_white; }
@@ -359,7 +359,7 @@ QPushButton#primary:focus, QPushButton#nav:focus, QPushButton#navActive:focus, Q
 QTextBrowser:focus { border:2px solid $rim_focus; }
 QListWidget:focus, QTableWidget:focus { border:2px solid $rim_focus; }
 QCheckBox:focus, QRadioButton:focus { border:2px solid $rim_focus; border-radius:$radius_control; }
-QTextBrowser { background:$surface_chat; border:1px solid $rim_chat; border-radius:$radius_card; padding:$padding_chat; selection-background-color:$accent_primary_bottom; }
+QTextBrowser { background:transparent; border:0; border-radius:$radius_card; padding:$padding_chat; selection-background-color:$accent_primary_bottom; }
 QComboBox QAbstractItemView { background:$surface_combo_view; selection-background-color:$accent_primary_bottom; }
 QListWidget, QTableWidget { selection-background-color:$accent_primary_bottom; }
 QProgressBar { background:$surface_input; border:1px solid $rim_soft; border-radius:$radius_progress; height:10px; text-align:center; font-size:9px; color:$text_progress; }
@@ -18307,6 +18307,14 @@ class ForgeWindow(QMainWindow):
         # (stage or background) to file its reply as the revision.
         self._pending_artifact_comment = None
         self._build_ui()
+        # Unslop (2026-12-25): Qt hands initial focus to the first
+        # topbar button (the hamburger), so the shared :focus ring
+        # painted a permanent amber outline from launch. Initial
+        # focus belongs on the chat input; showEvent moves it on
+        # the first show. (A deferred timer was tried first and
+        # removed: it fired inside later modal dialogs' event
+        # loops and wedged them - RecipeAuthoringTests hung.)
+        self._initial_focus_pending = True
         if self._vault_plaintext_left:
             self.log("⚠ Vault migration incomplete. These keys are "
                      "still in plain text in connectors.json: "
@@ -19569,7 +19577,7 @@ class ForgeWindow(QMainWindow):
         stamp = QLabel("B/N/B STUDIO · EST. 2026"); stamp.setObjectName("stamp"); sl.addWidget(stamp)
         sl.addSpacing(16)
         # Note 24: Projects folds as an accordion section.
-        proj_sec = AccordionSection("projects", "[01] PROJECTS")
+        proj_sec = AccordionSection("projects", "PROJECTS")
         # R3-08: the project rows live in their own scroll area -
         # the [02] history pattern. The sidebar's content stands
         # ~350 px taller than a 1366x732 window, and the layout's
@@ -19607,7 +19615,7 @@ class ForgeWindow(QMainWindow):
         # never hide them. The list itself lives in its own scroll area
         # holding all of the sidebar's stretch, so every past chat stays
         # reachable at any window size.
-        conv_sec = AccordionSection("conversations", "[02] CONVERSATIONS")
+        conv_sec = AccordionSection("conversations", "CONVERSATIONS")
         pinned = QWidget(); pin_lay = QVBoxLayout(pinned)
         pin_lay.setContentsMargins(0, 0, 0, 0); pin_lay.setSpacing(9)
         self.new_btn = QPushButton("＋   New conversation")
@@ -20075,7 +20083,7 @@ class ForgeWindow(QMainWindow):
                       self.design_canvas_win, self.run_win,
                       self.debug_win):
             _install_geometry_memory(_room, self._geometry_settings)
-        compose = QFrame(); compose.setStyleSheet(f"QFrame{{background:qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {TOKENS['surface_compose_top']}, stop:1 {TOKENS['surface_compose_bottom']});border:1px solid {TOKENS['rim']};border-radius:{TOKENS['radius_compose']};}}")
+        compose = QFrame(); compose.setStyleSheet(f"QFrame{{background:{TOKENS['surface_compose_top']};border:1px solid {TOKENS['rim']};border-radius:{TOKENS['radius_compose']};}}")
         compose_layout = QVBoxLayout(compose); compose_layout.setContentsMargins(16, 10, 16, 12); compose_layout.setSpacing(6)
         self.image_label = QLabel(""); self.image_label.setObjectName("muted"); compose_layout.addWidget(self.image_label)
         # Item #71: the attachment strip — pending attachments as
@@ -20220,7 +20228,7 @@ class ForgeWindow(QMainWindow):
         # Note 24: Agent Control folds as an accordion section; its action
         # buttons (Customize, Phone deck, Rescan) moved into the hamburger
         # menu with the rest of the diet.
-        control_sec = AccordionSection("agent_control", "[03] AGENT CONTROL")
+        control_sec = AccordionSection("agent_control", "AGENT CONTROL")
         self.agent_state = QLabel("●  IDLE"); self.agent_state.setStyleSheet(f"color:{TOKENS['state_idle']};font-weight:700;")
         control_sec.body_layout.addWidget(self.agent_state)
         control_sec.body_layout.addSpacing(8)
@@ -30544,6 +30552,16 @@ class ForgeWindow(QMainWindow):
             if self.messages and self.messages[0].get("role") == "system":
                 self.messages[0]["content"] = self.build_system_prompt()
             self._update_context_gauge()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Unslop (2026-12-25): first show only - move the initial
+        # focus from the hamburger (Qt's default first-in-chain)
+        # to the chat input, synchronously, so no pending timer
+        # can fire inside a later modal dialog's event loop.
+        if getattr(self, "_initial_focus_pending", False):
+            self._initial_focus_pending = False
+            self.input.setFocus()
 
     def closeEvent(self, event):
         # Sweep R39: the periodic timers stop FIRST — a tick firing
