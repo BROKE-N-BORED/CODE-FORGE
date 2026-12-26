@@ -9728,7 +9728,7 @@ class AuditSweepSourceTests(unittest.TestCase):
 
     def test_app_start_and_title_share_the_version_constant(self):
         source = self._main_source()
-        self.assertIn('APP_VERSION = "2.8"', source)
+        self.assertIn('APP_VERSION = "2.9"', source)
         self.assertIn("version=APP_VERSION", source)
         self.assertIn("CODE FORGE v{APP_VERSION}", source)
 
@@ -21282,10 +21282,15 @@ class EmDashGuardTests(unittest.TestCase):
     # +1 (the toolgroups import at the top of main.py, above
     # every site; the build's other main.py edits sit below all
     # six sites).
+    # Unslop (2026-12-25) recomputed these: the last four moved
+    # +8 (the initial-focus block in ForgeWindow.__init__, above
+    # them); the first two did not move (the palette and compose
+    # edits are line-count neutral, and the section-label edits
+    # sit below all six sites).
     ALLOWED = {
         ("forge/main.py", 13968), ("forge/main.py", 14107),
-        ("forge/main.py", 18923), ("forge/main.py", 18931),
-        ("forge/main.py", 18947), ("forge/main.py", 18968),
+        ("forge/main.py", 18931), ("forge/main.py", 18939),
+        ("forge/main.py", 18955), ("forge/main.py", 18976),
     }
 
     @staticmethod
@@ -29592,23 +29597,42 @@ class TokensTests(unittest.TestCase):
     every blue-hue token value moved to the warm family at the
     same lightness. The pin below was REGENERATED from
     build_style(TOKENS) after the re-base — it now freezes the
-    warm palette, and RebaseGuardTests asserts no blue returns."""
+    warm palette, and RebaseGuardTests asserts no blue returns.
+
+    UNSLOP RE-BASE (2026-12-25, owner's order): the gradients
+    came off the buttons and panels, the 19 surface shades
+    collapsed to a 5-value ladder, the structural rims went
+    neutral (amber is focus, hover and the primary action
+    only), the progress chunk quieted to a muted tan, and the
+    chat pane lost its frame. The pin below was REGENERATED
+    from build_style(TOKENS) again, the rim pin moved with it,
+    and rim_chat / surface_chat — no longer referenced by the
+    template now the chat paints no border or background —
+    stay in TOKENS as reserved keys (see INLINE_ONLY_TOKENS)."""
 
     # The pinned STYLE literal: originally the pre-G7 snapshot;
     # regenerated programmatically from build_style(TOKENS) after
-    # the 2026-11-09 palette re-base (do not hand-edit — regenerate).
-    EXPECTED_STYLE = "\nQWidget { background:#12100d; color:#eae6df; font-family:'Inter','Noto Sans',sans-serif; font-size:13px; }\nQMainWindow { background:#12100d; }\nQFrame#sidebar, QFrame#inspector { background:qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #332e26, stop:0.05 #221f1a, stop:1 #201c17); border:0; }\nQFrame#sidebar { border-right:1px solid rgba(255,179,71,0.30); }\nQFrame#inspector { border-left:1px solid rgba(255,179,71,0.30); }\nQFrame#header { background:#221f1a; border-bottom:1px solid rgba(255,179,71,0.30); }\nQLabel#brand { font-size:20px; font-weight:300; letter-spacing:4px; color:#f3ede0; }\nQLabel#stamp { color:#c9aa7f; font-family:'DejaVu Sans Mono',monospace; font-size:10px; letter-spacing:1px; }\nQLabel#muted { color:#a39a8b; }\nQLabel#section { color:#c9aa7f; font-size:10px; font-weight:700; letter-spacing:1.6px; }\nQLabel#big { font-size:15px; font-weight:700; color:#f8f7f5; }\nQPushButton { background:qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #38322a, stop:1 #2d2922); border:1px solid #554c3e; border-radius:7px; padding:8px 12px; color:#f0ede7; }\nQPushButton:hover { background:#433c31; border-color:rgba(255,179,71,0.45); }\nQPushButton:pressed { background:#201c17; }\nQPushButton:disabled { background:#1b1814; border-color:#453e33; color:#a39a8b; }\nQPushButton#primary { background:qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #c2611a, stop:1 #a34d12); border-color:#c2611a; color:white; font-weight:700; }\nQPushButton#primary:hover { background:#c2611a; }\nQPushButton#primary:pressed { background:#a34d12; }\nQPushButton#primary:disabled { background:#1b1814; border-color:#453e33; color:#a39a8b; }\nQPushButton#nav { text-align:left; background:transparent; border:0; padding:9px 10px; color:#c4bdae; }\nQPushButton#nav:hover { background:#312c25; color:white; }\nQPushButton#nav:pressed { background:#2e2a20; }\nQPushButton#nav:disabled { color:#a39a8b; }\nQPushButton#navActive { text-align:left; background:#2e2a20; border:1px solid #a34d12; border-radius:7px; padding:9px 10px; color:#ffd9ae; }\nQPushButton#navActive:pressed { background:#201c17; }\nQPushButton#navActive:disabled { background:#1b1814; border-color:#453e33; color:#a39a8b; }\nQLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox { background:#1b1814; border:1px solid #453e33; border-radius:7px; padding:9px; selection-background-color:#a34d12; }\nQLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border:2px solid rgba(255,179,71,0.55); }\nQPushButton:focus { border:2px solid rgba(255,179,71,0.55); }\nQPushButton#primary:focus, QPushButton#nav:focus, QPushButton#navActive:focus, QPushButton#accordion:focus, QPushButton#topbarBtn:focus, QPushButton#topbarBtn:checked:focus { border:2px solid rgba(255,179,71,0.55); }\nQTextBrowser:focus { border:2px solid rgba(255,179,71,0.55); }\nQListWidget:focus, QTableWidget:focus { border:2px solid rgba(255,179,71,0.55); }\nQCheckBox:focus, QRadioButton:focus { border:2px solid rgba(255,179,71,0.55); border-radius:7px; }\nQTextBrowser { background:#201d18; border:1px solid rgba(255,179,71,0.38); border-radius:12px; padding:12px; selection-background-color:#a34d12; }\nQComboBox QAbstractItemView { background:#27231d; selection-background-color:#a34d12; }\nQListWidget, QTableWidget { selection-background-color:#a34d12; }\nQProgressBar { background:#1b1814; border:1px solid rgba(255,179,71,0.18); border-radius:5px; height:10px; text-align:center; font-size:9px; color:#e0dacf; }\nQProgressBar::chunk { background:#b47f4a; border-radius:3px; }\nQProgressBar#hot::chunk { background:#d97a26; }\nQProgressBar#crit::chunk { background:#c0392b; }\nQStatusBar { background:#201c17; color:#a39a8b; }\nQSplitter::handle { background:#3f382e; width:1px; }\nQScrollBar:vertical { background:#1b1814; width:10px; margin:0px; border:0; }\nQScrollBar:horizontal { background:#1b1814; height:10px; margin:0px; border:0; }\nQScrollBar::handle:vertical { background:#38322a; border:1px solid #554c3e; border-radius:5px; min-height:20px; }\nQScrollBar::handle:horizontal { background:#38322a; border:1px solid #554c3e; border-radius:5px; min-width:20px; }\nQScrollBar::handle:vertical:hover { background:#433c31; }\nQScrollBar::handle:horizontal:hover { background:#433c31; }\nQScrollBar::handle:vertical:pressed { background:#2d2922; }\nQScrollBar::handle:horizontal:pressed { background:#2d2922; }\nQScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }\nQScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background:transparent; }\nQScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0px; background:transparent; border:0; }\nQScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width:0px; background:transparent; border:0; }\nQScrollBar::up-arrow:vertical, QScrollBar::down-arrow:vertical { background:transparent; border:0; width:0px; height:0px; }\nQScrollBar::left-arrow:horizontal, QScrollBar::right-arrow:horizontal { background:transparent; border:0; width:0px; height:0px; }\nQToolTip { background:#231f1a; border:1px solid #4a4236; color:#eae6df; padding:4px 8px; }\nQTabWidget::pane { border:1px solid rgba(255,179,71,0.18); background:#201c17; }\nQTabBar::tab { background:transparent; border:0; border-bottom:2px solid transparent; padding:8px 14px; color:#c4bdae; }\nQTabBar::tab:hover { background:#312c25; color:white; }\nQTabBar::tab:selected { background:#221f1a; border-bottom:2px solid #c2611a; color:#ffd9ae; }\nQCheckBox:disabled { color:#a39a8b; }\nQCheckBox::indicator { width:16px; height:16px; border:1px solid #554c3e; border-radius:3px; background:#1b1814; }\nQCheckBox::indicator:hover { border-color:rgba(255,179,71,0.45); }\nQCheckBox::indicator:checked { background:#c2611a; border-color:#c2611a; }\nQCheckBox::indicator:disabled { background:#1b1814; border-color:#453e33; }\nQRadioButton:disabled { color:#a39a8b; }\nQRadioButton::indicator { width:16px; height:16px; border:1px solid #554c3e; border-radius:8px; background:#1b1814; }\nQRadioButton::indicator:hover { border-color:rgba(255,179,71,0.45); }\nQRadioButton::indicator:checked { background:#c2611a; border-color:#c2611a; }\nQRadioButton::indicator:disabled { background:#1b1814; border-color:#453e33; }\nQListWidget::item { padding:4px 8px; color:#eae6df; }\nQListWidget::item:hover { background:#312c25; }\nQListWidget::item:selected { background:#383229; }\nQPushButton#accordion { text-align:left; background:transparent; border:0; padding:4px 2px; color:#c9aa7f; font-size:10px; font-weight:700; letter-spacing:1.6px; }\nQPushButton#accordion:hover { color:#e2c9a9; background:transparent; }\nQPushButton#accordion:pressed { background:#312c25; }\nQPushButton#accordion:disabled { color:#a39a8b; }\nQPushButton#topbarBtn { padding:5px 10px; }\nQPushButton#topbarBtn:checked { background:#40392f; border-color:#a34d12; color:#ffd9ae; }\nQPushButton#topbarBtn:pressed { background:#201c17; }\nQPushButton#topbarBtn:disabled { background:#1b1814; border-color:#453e33; color:#a39a8b; }\nQScrollArea#historyScroll { background:#201c17; border:0; }\nQWidget#historyContent { background:#201c17; }\nQScrollArea#projectScroll { background:#201c17; border:0; }\nQWidget#projectContent { background:#201c17; }\nQMenu { background:#231f1a; border:1px solid #4a4236; }\nQMenu::item { padding:7px 22px 7px 12px; color:#eae6df; }\nQMenu::item:selected { background:#383229; }\nQMenu::separator { height:1px; background:#3f382e; margin:4px 8px; }\n"
+    # the 2026-11-09 palette re-base, and again after the
+    # 2026-12-25 unslop re-base (do not hand-edit — regenerate).
+    EXPECTED_STYLE = "\nQWidget { background:#12100d; color:#eae6df; font-family:'Inter','Noto Sans',sans-serif; font-size:13px; }\nQMainWindow { background:#12100d; }\nQFrame#sidebar, QFrame#inspector { background:#201c17; border:0; }\nQFrame#sidebar { border-right:1px solid rgba(234,230,223,0.14); }\nQFrame#inspector { border-left:1px solid rgba(234,230,223,0.14); }\nQFrame#header { background:#201c17; border-bottom:1px solid rgba(234,230,223,0.14); }\nQLabel#brand { font-size:20px; font-weight:300; letter-spacing:4px; color:#f3ede0; }\nQLabel#stamp { color:#c9aa7f; font-family:'DejaVu Sans Mono',monospace; font-size:10px; letter-spacing:1px; }\nQLabel#muted { color:#a39a8b; }\nQLabel#section { color:#c9aa7f; font-size:10px; font-weight:700; letter-spacing:1.6px; }\nQLabel#big { font-size:15px; font-weight:700; color:#f8f7f5; }\nQPushButton { background:#2e2a20; border:1px solid #554c3e; border-radius:7px; padding:8px 12px; color:#f0ede7; }\nQPushButton:hover { background:#38322a; border-color:rgba(255,179,71,0.45); }\nQPushButton:pressed { background:#201c17; }\nQPushButton:disabled { background:#1b1814; border-color:#453e33; color:#a39a8b; }\nQPushButton#primary { background:#a34d12; border-color:#c2611a; color:white; font-weight:700; }\nQPushButton#primary:hover { background:#c2611a; }\nQPushButton#primary:pressed { background:#201c17; }\nQPushButton#primary:disabled { background:#1b1814; border-color:#453e33; color:#a39a8b; }\nQPushButton#nav { text-align:left; background:transparent; border:0; padding:9px 10px; color:#c4bdae; }\nQPushButton#nav:hover { background:#38322a; color:white; }\nQPushButton#nav:pressed { background:#2e2a20; }\nQPushButton#nav:disabled { color:#a39a8b; }\nQPushButton#navActive { text-align:left; background:#2e2a20; border:1px solid #a34d12; border-radius:7px; padding:9px 10px; color:#ffd9ae; }\nQPushButton#navActive:pressed { background:#201c17; }\nQPushButton#navActive:disabled { background:#1b1814; border-color:#453e33; color:#a39a8b; }\nQLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox { background:#1b1814; border:1px solid #453e33; border-radius:7px; padding:9px; selection-background-color:#a34d12; }\nQLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border:2px solid rgba(255,179,71,0.55); }\nQPushButton:focus { border:2px solid rgba(255,179,71,0.55); }\nQPushButton#primary:focus, QPushButton#nav:focus, QPushButton#navActive:focus, QPushButton#accordion:focus, QPushButton#topbarBtn:focus, QPushButton#topbarBtn:checked:focus { border:2px solid rgba(255,179,71,0.55); }\nQTextBrowser:focus { border:2px solid rgba(255,179,71,0.55); }\nQListWidget:focus, QTableWidget:focus { border:2px solid rgba(255,179,71,0.55); }\nQCheckBox:focus, QRadioButton:focus { border:2px solid rgba(255,179,71,0.55); border-radius:7px; }\nQTextBrowser { background:transparent; border:0; border-radius:12px; padding:12px; selection-background-color:#a34d12; }\nQComboBox QAbstractItemView { background:#201c17; selection-background-color:#a34d12; }\nQListWidget, QTableWidget { selection-background-color:#a34d12; }\nQProgressBar { background:#1b1814; border:1px solid rgba(234,230,223,0.08); border-radius:5px; height:10px; text-align:center; font-size:9px; color:#e0dacf; }\nQProgressBar::chunk { background:#8a7a5f; border-radius:3px; }\nQProgressBar#hot::chunk { background:#d97a26; }\nQProgressBar#crit::chunk { background:#c0392b; }\nQStatusBar { background:#201c17; color:#a39a8b; }\nQSplitter::handle { background:#38322a; width:1px; }\nQScrollBar:vertical { background:#1b1814; width:10px; margin:0px; border:0; }\nQScrollBar:horizontal { background:#1b1814; height:10px; margin:0px; border:0; }\nQScrollBar::handle:vertical { background:#2e2a20; border:1px solid #554c3e; border-radius:5px; min-height:20px; }\nQScrollBar::handle:horizontal { background:#2e2a20; border:1px solid #554c3e; border-radius:5px; min-width:20px; }\nQScrollBar::handle:vertical:hover { background:#38322a; }\nQScrollBar::handle:horizontal:hover { background:#38322a; }\nQScrollBar::handle:vertical:pressed { background:#2e2a20; }\nQScrollBar::handle:horizontal:pressed { background:#2e2a20; }\nQScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }\nQScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background:transparent; }\nQScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0px; background:transparent; border:0; }\nQScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width:0px; background:transparent; border:0; }\nQScrollBar::up-arrow:vertical, QScrollBar::down-arrow:vertical { background:transparent; border:0; width:0px; height:0px; }\nQScrollBar::left-arrow:horizontal, QScrollBar::right-arrow:horizontal { background:transparent; border:0; width:0px; height:0px; }\nQToolTip { background:#201c17; border:1px solid #4a4236; color:#eae6df; padding:4px 8px; }\nQTabWidget::pane { border:1px solid rgba(234,230,223,0.08); background:#201c17; }\nQTabBar::tab { background:transparent; border:0; border-bottom:2px solid transparent; padding:8px 14px; color:#c4bdae; }\nQTabBar::tab:hover { background:#38322a; color:white; }\nQTabBar::tab:selected { background:#201c17; border-bottom:2px solid #c2611a; color:#ffd9ae; }\nQCheckBox:disabled { color:#a39a8b; }\nQCheckBox::indicator { width:16px; height:16px; border:1px solid #554c3e; border-radius:3px; background:#1b1814; }\nQCheckBox::indicator:hover { border-color:rgba(255,179,71,0.45); }\nQCheckBox::indicator:checked { background:#c2611a; border-color:#c2611a; }\nQCheckBox::indicator:disabled { background:#1b1814; border-color:#453e33; }\nQRadioButton:disabled { color:#a39a8b; }\nQRadioButton::indicator { width:16px; height:16px; border:1px solid #554c3e; border-radius:8px; background:#1b1814; }\nQRadioButton::indicator:hover { border-color:rgba(255,179,71,0.45); }\nQRadioButton::indicator:checked { background:#c2611a; border-color:#c2611a; }\nQRadioButton::indicator:disabled { background:#1b1814; border-color:#453e33; }\nQListWidget::item { padding:4px 8px; color:#eae6df; }\nQListWidget::item:hover { background:#38322a; }\nQListWidget::item:selected { background:#38322a; }\nQPushButton#accordion { text-align:left; background:transparent; border:0; padding:4px 2px; color:#c9aa7f; font-size:10px; font-weight:700; letter-spacing:1.6px; }\nQPushButton#accordion:hover { color:#e2c9a9; background:transparent; }\nQPushButton#accordion:pressed { background:#38322a; }\nQPushButton#accordion:disabled { color:#a39a8b; }\nQPushButton#topbarBtn { padding:5px 10px; }\nQPushButton#topbarBtn:checked { background:#38322a; border-color:#a34d12; color:#ffd9ae; }\nQPushButton#topbarBtn:pressed { background:#201c17; }\nQPushButton#topbarBtn:disabled { background:#1b1814; border-color:#453e33; color:#a39a8b; }\nQScrollArea#historyScroll { background:#201c17; border:0; }\nQWidget#historyContent { background:#201c17; }\nQScrollArea#projectScroll { background:#201c17; border:0; }\nQWidget#projectContent { background:#201c17; }\nQMenu { background:#201c17; border:1px solid #4a4236; }\nQMenu::item { padding:7px 22px 7px 12px; color:#eae6df; }\nQMenu::item:selected { background:#38322a; }\nQMenu::separator { height:1px; background:#38322a; margin:4px 8px; }\n"
 
     # Tokens STYLE itself consumes (the template's placeholders).
-    STYLE_TOKENS = ['accent_primary_bottom', 'accent_primary_top', 'border_button', 'border_input', 'border_menu', 'padding_accordion', 'padding_button', 'padding_chat', 'padding_input', 'padding_menu_item', 'padding_nav', 'padding_topbar', 'progress_chunk', 'progress_crit', 'progress_hot', 'radius_card', 'radius_chunk', 'radius_control', 'radius_progress', 'rim', 'rim_chat', 'rim_focus', 'rim_hover', 'rim_soft', 'surface_base', 'surface_button_bottom', 'surface_button_hover', 'surface_button_top', 'surface_chat', 'surface_combo_view', 'surface_glass_bottom', 'surface_glass_mid', 'surface_glass_top', 'surface_input', 'surface_menu', 'surface_menu_selected', 'surface_nav_active', 'surface_nav_hover', 'surface_splitter', 'surface_topbar_checked', 'text_accordion_hover', 'text_amber_light', 'text_base', 'text_big', 'text_brand', 'text_button', 'text_muted', 'text_nav', 'text_progress', 'text_section', 'text_white']
+    STYLE_TOKENS = ['accent_primary_bottom', 'accent_primary_top', 'border_button', 'border_input', 'border_menu', 'padding_accordion', 'padding_button', 'padding_chat', 'padding_input', 'padding_menu_item', 'padding_nav', 'padding_topbar', 'progress_chunk', 'progress_crit', 'progress_hot', 'radius_card', 'radius_chunk', 'radius_control', 'radius_progress', 'rim', 'rim_focus', 'rim_hover', 'rim_soft', 'surface_base', 'surface_button_bottom', 'surface_button_hover', 'surface_button_top', 'surface_combo_view', 'surface_glass_bottom', 'surface_glass_mid', 'surface_glass_top', 'surface_input', 'surface_menu', 'surface_menu_selected', 'surface_nav_active', 'surface_nav_hover', 'surface_splitter', 'surface_topbar_checked', 'text_accordion_hover', 'text_amber_light', 'text_base', 'text_big', 'text_brand', 'text_button', 'text_muted', 'text_nav', 'text_progress', 'text_section', 'text_white']
 
     # Tokens that exist only for inline stylesheets in main.py.
     # T7 (2026-11-12) adds the state trio: state_error /
     # state_thinking / state_warn (error, thinking and warning
     # colors for the agent-state label and connection lamp).
+    # Unslop (2026-12-25) adds rim_chat and surface_chat: the
+    # template no longer references them (the chat pane paints
+    # no border or background now), but both keys REMAIN in
+    # TOKENS as reserved keys — surface_chat is still read by
+    # a custom painter in layout code — so they are accounted
+    # for here, keeping the key-set invariant exact.
     INLINE_ONLY_TOKENS = ["accent_amber", "radius_compose",
-                          "state_error", "state_idle",
+                          "rim_chat", "state_error", "state_idle",
                           "state_thinking", "state_warn",
+                          "surface_chat",
                           "surface_compose_bottom",
                           "surface_compose_top", "surface_danger"]
 
@@ -29642,7 +29666,10 @@ class TokensTests(unittest.TestCase):
                      "padding_menu_item"):
             self.assertIn(name, tokens)
         self.assertEqual(tokens["surface_base"], "#12100d")
-        self.assertEqual(tokens["rim"], "rgba(255,179,71,0.30)")
+        # Unslop re-base (2026-12-25): rim is the neutral
+        # structural border now; amber lives in rim_focus /
+        # rim_hover only.
+        self.assertEqual(tokens["rim"], "rgba(234,230,223,0.14)")
         self.assertEqual(tokens["text_brand"], "#f3ede0")
         self.assertEqual(tokens["accent_primary_bottom"], "#a34d12")
         self.assertEqual(tokens["radius_control"], "7px")
@@ -29676,18 +29703,19 @@ class TokensTests(unittest.TestCase):
              "color:#eae6df;font-weight:700;font-size:12px;"),
             (f"color:{t['text_muted']};font-size:17px;",
              "color:#a39a8b;font-size:17px;"),
+            # Unslop re-base (2026-12-25): rim renders neutral
+            # now, and the compose frame is a flat panel fill
+            # (the two-stop glass gradient is gone from main.py;
+            # this case mirrors the code there).
             (f"padding:6px 16px;background:{t['surface_glass_bottom']};"
              f"border-top:1px solid {t['rim']};",
              "padding:6px 16px;background:#201c17;"
-             "border-top:1px solid rgba(255,179,71,0.30);"),
-            (f"QFrame{{background:qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-             f"stop:0 {t['surface_compose_top']}, "
-             f"stop:1 {t['surface_compose_bottom']});"
+             "border-top:1px solid rgba(234,230,223,0.14);"),
+            (f"QFrame{{background:{t['surface_compose_top']};"
              f"border:1px solid {t['rim']};"
              f"border-radius:{t['radius_compose']};}}",
-             "QFrame{background:qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-             "stop:0 #2c2720, stop:1 #201d18);"
-             "border:1px solid rgba(255,179,71,0.30);"
+             "QFrame{background:#201c17;"
+             "border:1px solid rgba(234,230,223,0.14);"
              "border-radius:16px;}"),
             (f"color:{t['state_idle']};font-weight:700;",
              "color:#b8ac9a;font-weight:700;"),
@@ -38605,9 +38633,15 @@ class StatesStyleTests(unittest.TestCase):
     def test_primary_has_pressed_and_disabled(self):
         rules = self._rules(self.main.STYLE)
         t = self.main.TOKENS
+        # UNSLOP RE-BASE (2026-12-25, owner's order): the flat
+        # treatment retired the ember gradient, so a pressed
+        # primary now takes the same inset panel surface as the
+        # base button instead of the old gradient's bottom stop
+        # (accent_primary_bottom). The pin follows the approved
+        # palette, the same event the TokensTests pins record.
         self.assertEqual(
             rules["QPushButton#primary:pressed"]["background"],
-            t["accent_primary_bottom"])
+            t["surface_glass_bottom"])
         disabled = rules["QPushButton#primary:disabled"]
         self.assertEqual(disabled["color"], t["text_muted"])
         self.assertEqual(disabled["background"], t["surface_input"])
@@ -66658,19 +66692,19 @@ class AutoUpdateWindowTests(unittest.TestCase):
             patcher.stop()
 
     def _newer_result(self):
-        return {"state": "newer", "latest": "2.9",
+        return {"state": "newer", "latest": "2.10",
                 "url": "https://example.invalid/release",
                 "reason": "", "notes": "Bug fixes.",
-                "zip": {"name": "CODE-FORGE-v2.9.zip",
+                "zip": {"name": "CODE-FORGE-v2.10.zip",
                         "url": "https://example.invalid/z.zip",
                         "size": 3},
-                "sidecar": {"name": "CODE-FORGE-v2.9.zip.sha256",
+                "sidecar": {"name": "CODE-FORGE-v2.10.zip.sha256",
                             "url": "https://example.invalid/s",
                             "size": 1}}
 
-    def test_app_version_is_2_8(self):
+    def test_app_version_is_2_9(self):
         import forge.main as main_mod
-        self.assertEqual(main_mod.APP_VERSION, "2.8")
+        self.assertEqual(main_mod.APP_VERSION, "2.9")
 
     def test_menu_entry_exists_and_runs_a_manual_check(self):
         from unittest import mock
@@ -66766,14 +66800,14 @@ class AutoUpdateWindowTests(unittest.TestCase):
                 self.assertEqual(downloads, [])
                 self.assertEqual(len(_FakeMessageBox.instances), 1)
                 box = _FakeMessageBox.instances[0]
-                self.assertIn("2.9", box.text)
+                self.assertIn("2.10", box.text)
                 # The safe answer is the default.
                 self.assertIs(box.default, box.buttons["Later"])
                 _FakeMessageBox.next_click = "Update now"
                 win._on_update_check_done(
                     self._newer_result(), manual=False)
             self.assertEqual(len(downloads), 1)
-            self.assertEqual(downloads[0]["latest"], "2.9")
+            self.assertEqual(downloads[0]["latest"], "2.10")
         finally:
             win.close()
             self._stop_patchers(patchers)
@@ -66824,8 +66858,8 @@ class AutoUpdateWindowTests(unittest.TestCase):
             win._spawn_updater_and_quit = (
                 lambda zip_path, extras: spawns.append(
                     (zip_path, extras)))
-            prepared = {"zip": "/tmp/CODE-FORGE-v2.9.zip",
-                        "sha256": "c" * 64, "version": "2.9"}
+            prepared = {"zip": "/tmp/CODE-FORGE-v2.10.zip",
+                        "sha256": "c" * 64, "version": "2.10"}
             with mock.patch.object(main_mod, "QMessageBox",
                                    _FakeMessageBox):
                 _FakeMessageBox.next_click = "Restart now"
@@ -66846,8 +66880,8 @@ class AutoUpdateWindowTests(unittest.TestCase):
             win._spawn_updater_and_quit = (
                 lambda zip_path, extras: spawns.append(
                     (zip_path, extras)))
-            prepared = {"zip": "/tmp/CODE-FORGE-v2.9.zip",
-                        "sha256": "c" * 64, "version": "2.9"}
+            prepared = {"zip": "/tmp/CODE-FORGE-v2.10.zip",
+                        "sha256": "c" * 64, "version": "2.10"}
             with mock.patch.object(main_mod, "QMessageBox",
                                    _FakeMessageBox):
                 _FakeMessageBox.next_click = "Not now"
@@ -66860,7 +66894,7 @@ class AutoUpdateWindowTests(unittest.TestCase):
             self.assertIsNotNone(record)
             self.assertEqual(record["zip"], prepared["zip"])
             self.assertEqual(record["sha256"], "c" * 64)
-            self.assertEqual(record["version"], "2.9")
+            self.assertEqual(record["version"], "2.10")
             self.assertEqual(len(_FakeMessageBox.informations), 1)
             self.assertIn("next time Code Forge starts",
                           _FakeMessageBox.informations[0][1])
